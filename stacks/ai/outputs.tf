@@ -32,3 +32,19 @@ output "lambda_role_arn" {
   description = "Raw-to-cleared Lambda execution role."
   value       = aws_iam_role.lambda.arn
 }
+
+output "custom_data_identifier_ids" {
+  description = "Custom data identifier IDs for the Macie job, keyed by name."
+  value = {
+    routing_number       = aws_macie2_custom_data_identifier.routing_number.id
+    commercial_member_id = aws_macie2_custom_data_identifier.commercial_member_id.id
+  }
+}
+
+output "custom_data_identifier_ids_csv" {
+  description = "Comma-separated custom data identifier IDs, as macie_job.sh's CUSTOM_IDENTIFIER_IDS expects."
+  value = join(",", [
+    aws_macie2_custom_data_identifier.routing_number.id,
+    aws_macie2_custom_data_identifier.commercial_member_id.id,
+  ])
+}

@@ -130,8 +130,21 @@ resource "aws_cloudwatch_log_group" "macie_jobs" {
 # ---- The Macie job (behind var.run_macie_job) ----
 # Created by scripts/macie_job.sh so that managedDataIdentifierSelector is set
 # explicitly to ALL (the provider cannot set it; the API default is RECOMMENDED).
+#
+# triggers_replace: a terraform_data resource only runs its create provisioner when
+# it is created. Without this, a job already recorded in state would never be
+# re-run when the job name, client token or custom identifiers change; with it,
+# any such change replaces the resource: the destroy provisioner runs `cancel`
+# (a no-op for a COMPLETE job) and the create provisioner creates the new job.
 resource "terraform_data" "macie_job" {
   count = var.run_macie_job ? 1 : 0
+
+  triggers_replace = [
+    local.macie_job_name,
+    local.macie_job_token,
+    aws_macie2_custom_data_identifier.routing_number.id,
+    aws_macie2_custom_data_identifier.commercial_member_id.id,
+  ]
 
   input = {
     job_name     = local.macie_job_name
@@ -142,6 +155,12 @@ resource "terraform_data" "macie_job" {
     stack        = local.job_tag_value
     client_token = local.macie_job_token
     ssm_param    = local.job_id_param
+    baseline_ssm = local.job_id_baseline_param
+    placeholder  = local.job_id_placeholder
+    custom_ids = join(",", [
+      aws_macie2_custom_data_identifier.routing_number.id,
+      aws_macie2_custom_data_identifier.commercial_member_id.id,
+    ])
   }
 
   provisioner "local-exec" {
@@ -156,6 +175,10 @@ resource "terraform_data" "macie_job" {
       TAG_STACK    = self.input.stack
       CLIENT_TOKEN = self.input.client_token
       SSM_PARAM    = self.input.ssm_param
+
+      BASELINE_SSM_PARAM    = self.input.baseline_ssm
+      JOB_ID_PLACEHOLDER    = self.input.placeholder
+      CUSTOM_IDENTIFIER_IDS = self.input.custom_ids
     }
   }
 

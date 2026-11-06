@@ -32,7 +32,13 @@ JOB = "J"
 OK_LOG = ("JOB_CREATED", "ONE_TIME_JOB_STARTED", "BUCKET_MATCHED_THE_CRITERIA", "JOB_COMPLETED")
 
 
-def rec(key, code="COMPLETE", job=JOB, drop=None):
+CDI_HIT = {"detections": [{"arn": "arn:x", "name": "routing", "count": 2}], "totalCount": 2}
+CDI_EMPTY = {"detections": [], "totalCount": 0}
+
+
+def rec(key, code="COMPLETE", job=JOB, drop=None, cdi="unset", managed=None):
+    """cdi: "unset" omits customDataIdentifiers (as real records do when none ran).
+    managed: True/False overrides the FLAG-based sensitiveData content."""
     r = {
         "classificationDetails": {
             "jobId": job,
@@ -40,6 +46,10 @@ def rec(key, code="COMPLETE", job=JOB, drop=None):
         },
         "resourcesAffected": {"s3Bucket": {"name": "raw"}, "s3Object": {"key": key}},
     }
+    if cdi != "unset":
+        r["classificationDetails"]["result"]["customDataIdentifiers"] = cdi
+    if managed is not None:
+        r["classificationDetails"]["result"]["sensitiveData"] = [{"category": "X"}] if managed else []
     if drop == "status":
         del r["classificationDetails"]["result"]["status"]
     if drop == "key":
@@ -95,7 +105,7 @@ def sub_event(group="/aws/macie/classificationjobs", job=JOB):
     return {"awslogs": {"data": base64.b64encode(gzip.compress(json.dumps(payload).encode())).decode()}}
 
 
-class HandlerTests(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         h.COPY_ENABLED = True
 
@@ -105,6 +115,9 @@ class HandlerTests(unittest.TestCase):
         self.assertIn(contains, str(cm.exception))
         h.s3.copy_object.assert_not_called()
         self.assertEqual(env.cleared, set())
+
+
+class HandlerTests(Base):
 
     # --- happy paths ---
     def test_copy_enabled_copies_only_unflagged(self):
@@ -218,6 +231,83 @@ class HandlerTests(unittest.TestCase):
             self.assertEqual((out["flagged"], out["copied"]), (0, 10))
         finally:
             FLAG = saved
+
+
+class CustomIdentifierTests(Base):
+    """Custom data identifier detections must flag an object exactly like managed ones.
+
+    Field path (AWS docs, Macie API Reference "Findings" and User Guide "Schema for
+    reporting the location of sensitive data"): classificationDetails.result
+    .customDataIdentifiers.{detections[], totalCount}; same schema in discovery results.
+    """
+
+    def recs(self, **overrides):
+        """Records for RAW; overrides maps key -> kwargs for rec()."""
+        return [rec(k, **overrides.get(k, {})) for k in RAW]
+
+    def run_ok(self, records, finding_ids):
+        env = Env(records=records, finding_ids=finding_ids)
+        return env, h.lambda_handler({"jobId": JOB}, None)
+
+    def test_custom_only_detection_is_flagged_and_not_copied(self):
+        recs = self.recs(k7=dict(managed=False, cdi=CDI_HIT))
+        env, out = self.run_ok(recs, ("k1", "k4", "k7"))
+        self.assertNotIn("k7", env.cleared)
+        self.assertEqual(env.cleared, set(RAW) - FLAG - {"k7"})
+        self.assertEqual((out["flagged"], out["flaggedByCustomIdentifier"], out["copied"]), (3, 1, 7))
+
+    def test_managed_only_detection_still_flagged(self):
+        env, out = self.run_ok(self.recs(), ("k1", "k4"))
+        self.assertEqual((out["flagged"], out["flaggedByCustomIdentifier"]), (2, 0))
+
+    def test_both_managed_and_custom_counted_once(self):
+        recs = self.recs(k1=dict(cdi=CDI_HIT))  # k1 is also managed-flagged
+        env, out = self.run_ok(recs, ("k1", "k4"))
+        self.assertEqual((out["flagged"], out["flaggedByCustomIdentifier"]), (2, 1))
+        self.assertEqual(env.cleared, set(RAW) - FLAG)
+
+    def test_no_detections_with_absent_or_empty_custom_block_is_copied(self):
+        for cdi in ("unset", None, CDI_EMPTY, {}):
+            with self.subTest(cdi=cdi):
+                recs = self.recs(k8=dict(cdi=cdi))
+                env, out = self.run_ok(recs, ("k1", "k4"))
+                self.assertIn("k8", env.cleared)
+                self.assertEqual(out["flaggedByCustomIdentifier"], 0)
+
+    def test_nonzero_total_with_empty_detections_is_flagged(self):
+        recs = self.recs(k7=dict(managed=False, cdi={"detections": [], "totalCount": 3}))
+        env, out = self.run_ok(recs, ("k1", "k4", "k7"))
+        self.assertNotIn("k7", env.cleared)
+
+    def test_detections_without_total_is_flagged(self):
+        recs = self.recs(k7=dict(managed=False, cdi={"detections": CDI_HIT["detections"]}))
+        env, out = self.run_ok(recs, ("k1", "k4", "k7"))
+        self.assertNotIn("k7", env.cleared)
+
+    def test_custom_finding_not_visible_in_results_is_refused(self):
+        # Findings say k7 was hit, results carry no detection for it: still refused.
+        recs = self.recs(k7=dict(managed=False, cdi=CDI_EMPTY))
+        self.assertRefused(Env(records=recs, finding_ids=("k1", "k4", "k7")), contains="not flagged by parsed results")
+
+    def test_malformed_custom_block_is_refused(self):
+        bad = {
+            "string": "oops",
+            "list": [CDI_HIT],
+            "detections_not_list": {"detections": {"name": "x"}, "totalCount": 1},
+            "total_string": {"detections": [], "totalCount": "3"},
+            "total_bool": {"detections": [], "totalCount": True},
+            "total_negative": {"detections": [], "totalCount": -1},
+            "total_float": {"detections": [], "totalCount": 1.0},
+        }
+        for name, cdi in bad.items():
+            with self.subTest(case=name):
+                env = Env(records=self.recs(k7=dict(cdi=cdi)))
+                self.assertRefused(env, contains="customDataIdentifiers")
+
+    def test_malformed_managed_block_still_refused(self):
+        recs = self.recs(k7=dict(managed=None))
+        recs[7]["classificationDetails"]["result"]["sensitiveData"] = {"category": "X"}
+        self.assertRefused(Env(records=recs), contains="sensitiveData is not a list")
 
 
 if __name__ == "__main__":

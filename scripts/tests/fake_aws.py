@@ -2,7 +2,14 @@
 """Fake `aws` CLI for testing scripts/macie_job.sh offline.
 
 State comes from the JSON file in $FAKE_STATE:
-  {"jobs": {"<jobId>": {<describe-classification-job response>}}}
+  {"jobs": {"<jobId>": {<describe-classification-job response>}},
+   "ssm": {"<parameter name>": "<value>"},                      (optional)
+   "automatedDiscovery": {"status": "DISABLED|ENABLED",         (optional; default DISABLED)
+                          "stuck": true}}                       (update is a no-op)
+create-classification-job stores clientToken and customDataIdentifierIds, and like
+the real API answers a REPEATED client token with the EARLIER job instead of
+creating one. ssm get-parameter fails with ParameterNotFound for unknown names;
+put-parameter without --overwrite fails with ParameterAlreadyExists for known ones.
 list-classification-jobs returns JobSummary-shaped items built from those jobs
 and, like the real API, WITHOUT a `tags` field. describe-classification-job
 returns the full record, WITH `tags`. `--query` is evaluated with real JMESPath
@@ -73,23 +80,57 @@ def main():
             sys.exit(254)
         emit(args, job)
     elif (svc, op) == ("macie2", "create-classification-job"):
+        token = opt(args, "--client-token")
+        prior = next((j for j in jobs.values() if token and j.get("clientToken") == token), None)
+        if prior is not None:  # real Macie: same token -> the earlier job, nothing new created
+            emit(args, {"jobId": prior["jobId"]})
+            return
+        custom = []
+        if "--custom-data-identifier-ids" in args:
+            i = args.index("--custom-data-identifier-ids") + 1
+            while i < len(args) and not args[i].startswith("--"):
+                custom.append(args[i])
+                i += 1
         new = {
             "jobId": "NEWJOB",
             "jobStatus": "RUNNING",
             "jobType": "ONE_TIME",
             "name": opt(args, "--name"),
+            "clientToken": token,
             "tags": dict(kv.split("=") for kv in opt(args, "--tags").split(",")),
             "managedDataIdentifierSelector": opt(args, "--managed-data-identifier-selector") or "RECOMMENDED",
             "samplingPercentage": int(opt(args, "--sampling-percentage") or 100),
         }
+        if custom:
+            new["customDataIdentifierIds"] = custom
         jobs["NEWJOB"] = new
         json.dump(state, open(state_path, "w"))
         emit(args, {"jobId": "NEWJOB"})
     elif (svc, op) == ("macie2", "update-classification-job"):
         jobs[opt(args, "--job-id")]["jobStatus"] = opt(args, "--job-status")
         json.dump(state, open(state_path, "w"))
+    elif (svc, op) == ("macie2", "get-automated-discovery-configuration"):
+        emit(args, {"status": state.get("automatedDiscovery", {}).get("status", "DISABLED")})
+    elif (svc, op) == ("macie2", "update-automated-discovery-configuration"):
+        ad = state.setdefault("automatedDiscovery", {"status": "DISABLED"})
+        if not ad.get("stuck"):
+            ad["status"] = opt(args, "--status")
+        json.dump(state, open(state_path, "w"))
+    elif (svc, op) == ("ssm", "get-parameter"):
+        name = opt(args, "--name")
+        params = state.get("ssm", {})
+        if name not in params:
+            print("An error occurred (ParameterNotFound) when calling the GetParameter operation: ", file=sys.stderr)
+            sys.exit(254)
+        emit(args, {"Parameter": {"Name": name, "Value": params[name]}})
     elif (svc, op) == ("ssm", "put-parameter"):
-        pass
+        name = opt(args, "--name")
+        params = state.setdefault("ssm", {})
+        if name in params and "--overwrite" not in args:
+            print("An error occurred (ParameterAlreadyExists) when calling the PutParameter operation: ", file=sys.stderr)
+            sys.exit(254)
+        params[name] = opt(args, "--value")
+        json.dump(state, open(state_path, "w"))
     else:
         print(f"fake aws: unhandled {svc} {op}", file=sys.stderr)
         sys.exit(2)

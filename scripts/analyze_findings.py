@@ -7,6 +7,8 @@ content values are ever read into the report):
   1. manifest stats (objects, planted-sensitive objects, objects per planted type)
   2. ListFindings (paged) + GetFindings (batches of 50) for the job: objects per
      detection type, from classificationDetails.result.sensitiveData[].detections[].type
+     (managed identifiers) and classificationDetails.result.customDataIdentifiers
+     .detections[].name (custom identifiers)
   3. managed data identifier inventory and the planted-type -> identifier mapping
   4. per planted type: planted / flagged / missed, false positives, missed keys
   5. job result files (.jsonl.gz) downloaded to captures/raw/, schema check, status
@@ -49,13 +51,22 @@ NOT_MAPPED_NOTES = {
     "bank_account": "country-specific *_BANK_ACCOUNT_NUMBER identifiers (non-US formats)",
     "health_id_mbi": "USA_HEALTH_INSURANCE_CLAIM_NUMBER (HICN, a different format)",
 }
-# Detection type name in a finding -> planted type. The no-keyword card identifier
-# reports under the CREDIT_CARD_NUMBER detection type in findings.
+# Custom data identifiers (stacks/ai/custom_identifiers.tf), by the name Macie reports
+# in classificationDetails.result.customDataIdentifiers.detections[].name.
+CUSTOM_IDENTIFIER_NAMES = {
+    "routing_number": "verified-claims-ai-routing-number",
+    "health_id_commercial": "verified-claims-ai-commercial-member-id",
+}
+# Detection type name -> planted type. Managed identifiers report their ID under
+# sensitiveData[].detections[].type (the no-keyword card identifier reports under
+# CREDIT_CARD_NUMBER); custom identifiers report their name. The two namespaces are
+# merged below: a custom name cannot collide with a managed ID (upper-case ids).
 DETECTION_TO_PLANTED = {
     "CREDIT_CARD_NUMBER": "card_number",
     "CREDIT_CARD_NUMBER_(NO_KEYWORD)": "card_number",
     "BANK_ACCOUNT_NUMBER": "bank_account",
     "USA_MEDICARE_BENEFICIARY_IDENTIFIER": "health_id_mbi",
+    **{name: planted for planted, name in CUSTOM_IDENTIFIER_NAMES.items()},
 }
 
 REQUIRED_RECORD_PATHS = [
@@ -107,6 +118,30 @@ def detection_types(result):
             if detection.get("type"):
                 found.add(detection["type"])
     return found
+
+
+def custom_detection_names(result):
+    """Custom data identifier names in result.customDataIdentifiers.detections[].
+
+    Path per the AWS docs (Findings API reference; "Schema for reporting the location
+    of sensitive data"): classificationDetails.result.customDataIdentifiers
+    .detections[].name, shared by findings and discovery results. The whole block is
+    absent when no custom identifier detected anything. An entry with no name is
+    counted under its arn, or "custom:<unnamed>", so it is never silently dropped.
+    A detection with count 0 is not a detection.
+    """
+    block = (result or {}).get("customDataIdentifiers") or {}
+    names = set()
+    for detection in block.get("detections") or []:
+        if detection.get("count") == 0:
+            continue
+        names.add(detection.get("name") or detection.get("arn") or "custom:<unnamed>")
+    return names
+
+
+def all_detection_names(result):
+    """Managed detection types and custom identifier names, as one set of names."""
+    return detection_types(result) | custom_detection_names(result)
 
 
 def parse_jsonl_gz(data):
@@ -209,7 +244,8 @@ def fetch_findings(macie, job_id):
                 "key": f["resourcesAffected"]["s3Object"]["key"],
                 "bucket": f["resourcesAffected"]["s3Bucket"]["name"],
                 "status": (result.get("status") or {}).get("code"),
-                "types": detection_types(result),
+                "types": all_detection_names(result),
+                "custom": custom_detection_names(result),
             })
     return len(ids), reduced
 
@@ -218,6 +254,14 @@ def list_managed_identifiers(macie):
     items = []
     for page in macie.get_paginator("list_managed_data_identifiers").paginate():
         items.extend(page["items"])
+    return items
+
+
+def list_custom_identifiers(macie):
+    """[{id, name}] from ListCustomDataIdentifiers (read-only; not soft-deleted ones)."""
+    items = []
+    for page in macie.get_paginator("list_custom_data_identifiers").paginate():
+        items.extend(page.get("items", []))
     return items
 
 
@@ -257,14 +301,15 @@ def step2(raw_count, findings, job_id):
                                         sorted(collections.Counter(f["type"] for f in findings).items())))
     per_object = object_types((f["key"], f["types"]) for f in findings)
     by_type = collections.Counter(t for ts in per_object.values() for t in ts)
-    print("objects per detection type (objects, not occurrences):")
+    custom_objs = object_types((f["key"], f["custom"]) for f in findings)
+    print("objects per detection type (objects, not occurrences; custom identifiers marked):")
     for t, n in sorted(by_type.items()):
-        print(f"  {t}: {n}")
+        print(f"  {t}: {n}" + ("   [custom]" if any(t in c for c in custom_objs.values()) else ""))
     print(f"findings with no sensitiveData detections: {sum(1 for f in findings if not f['types'])}")
     return per_object
 
 
-def step3(identifiers, planted_types, seen_detection_types):
+def step3(identifiers, planted_types, seen_detection_types, custom_identifiers=()):
     ids = {i["id"] for i in identifiers}
     print("\n== 3. Managed data identifiers")
     print(f"count: {len(identifiers)}   by category: "
@@ -284,8 +329,16 @@ def step3(identifiers, planted_types, seen_detection_types):
         print(line)
     print("planted types with no managed identifier: "
           + (", ".join(t for t in planted_types if not [m for m in PLANTED_TO_MDI.get(t, []) if m in ids]) or "none"))
-    odd = sorted(t for t in seen_detection_types if t not in ids)
-    print("detection types seen in findings that are not an identifier ID: " + (", ".join(odd) or "none"))
+    custom_present = {c.get("name") for c in custom_identifiers}
+    print(f"custom data identifiers in this account: {len(custom_identifiers)}")
+    print("planted type -> custom identifier (name; present in this account?):")
+    for t in planted_types:
+        name = CUSTOM_IDENTIFIER_NAMES.get(t)
+        print(f"  {t}: " + (f"{name}; {'present' if name in custom_present else 'NOT present'}" if name else "none"))
+    odd = sorted(t for t in seen_detection_types if t not in ids and t not in custom_present
+                 and t not in CUSTOM_IDENTIFIER_NAMES.values())
+    print("detection types seen in findings that are neither a managed ID nor a known custom name: "
+          + (", ".join(odd) or "none"))
 
 
 def step4(manifest, per_object, planted_types):
@@ -365,8 +418,15 @@ def step5(s3, bucket, job_id, raw_dir, findings_flagged, findings_types, downloa
 
     rec_types = object_types(
         (dig(r, "resourcesAffected.s3Object.key")[1],
-         detection_types(dig(r, "classificationDetails.result")[1])) for r in records)
+         all_detection_names(dig(r, "classificationDetails.result")[1])) for r in records)
     rec_flagged = flagged_keys(rec_types)
+    print("objects per detection type from records (managed + custom): "
+          + (", ".join(f"{t}: {n}" for t, n in sorted(
+              collections.Counter(t for ts in rec_types.values() for t in ts).items())) or "none"))
+    print("records with a customDataIdentifiers block: "
+          f"{sum(1 for r in records if dig(r, 'classificationDetails.result.customDataIdentifiers')[0])}"
+          f"   with a custom detection: "
+          f"{sum(1 for r in records if custom_detection_names(dig(r, 'classificationDetails.result')[1]))}")
     print(f"flagged from records: {len(rec_flagged)}   flagged from findings: {len(findings_flagged)}")
     print(f"in findings not in records: {len(findings_flagged - rec_flagged)}   "
           f"in records not in findings: {len(rec_flagged - findings_flagged)}")
@@ -400,7 +460,7 @@ def main(argv=None):
     raw_count, findings = fetch_findings(macie, args.job_id)
     per_object = step2(raw_count, findings, args.job_id)
     seen = {t for ts in per_object.values() for t in ts}
-    step3(list_managed_identifiers(macie), planted_types, seen)
+    step3(list_managed_identifiers(macie), planted_types, seen, list_custom_identifiers(macie))
     flagged = step4(manifest, per_object, planted_types)
     step5(s3, bucket, args.job_id, args.raw_dir,
           flagged_keys(per_object), per_object, download=not args.no_download)

@@ -8,18 +8,25 @@ locals {
   results_bucket = "${var.project}-macie-results-${local.account_id}"
 
   results_prefix = "discovery-results/"
-  macie_job_name = "${var.project}-raw-scan"
+  # Job 2: managed + custom identifiers. Job 1 (the managed-only baseline) was named
+  # "${var.project}-raw-scan"; a new name keeps the two apart in list-classification-jobs.
+  macie_job_name = "${var.project}-raw-scan-custom"
   job_tag_value  = "ai" # stack=ai tag on the Macie job; used by scripts/macie_job.sh
 
   # Fixed idempotency token for create-classification-job. If a job created with
-  # it is ever cancelled, bump the suffix to allow a fresh job.
-  macie_job_token = "${var.project}-raw-scan-v1"
+  # it is ever cancelled, bump the suffix to allow a fresh job. NEVER reuse a token:
+  # Macie answers a repeated token with the EARLIER job (v1 belongs to job 1, the
+  # managed-only baseline), and macie_job.sh refuses to register that as job 2.
+  macie_job_token = "${var.project}-raw-scan-v2"
 
   # SSM parameter holding the Macie job ID. Terraform creates it with a
   # placeholder; scripts/macie_job.sh writes the real ID; the Lambda requires
   # the event jobId to equal it.
-  job_id_param       = "/${var.project}/ai/macie-job-id"
-  job_id_placeholder = "PLACEHOLDER-NOT-SET"
+  job_id_param = "/${var.project}/ai/macie-job-id"
+  # macie_job.sh copies the previously registered job ID here before it re-registers
+  # job_id_param, so the managed-only job's ID is not lost. Created by the script.
+  job_id_baseline_param = "/${var.project}/ai/macie-job-id-baseline-managed-only"
+  job_id_placeholder    = "PLACEHOLDER-NOT-SET"
 
   # ARNs built from names (not resource attributes) so the Lambda role policy is
   # known at plan time. The only value unknown until apply is the KMS key ARN.

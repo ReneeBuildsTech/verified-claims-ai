@@ -12,6 +12,17 @@ would-copy counts and the decision are logged, but nothing is copied.
 
 Flagged objects (any sensitive-data detection, from discovery results or
 findings) are dropped whole: they are never copied to cleared.
+
+Detections come in two places, both under classificationDetails.result in a
+discovery-result record and in a finding (same schema, per the Macie docs
+"Schema for reporting the location of sensitive data"):
+  sensitiveData[].detections[]         managed data identifiers
+  customDataIdentifiers.detections[]   custom data identifiers (+ totalCount)
+A result record is flagged if either has a detection. customDataIdentifiers is
+absent when no custom identifier produced a detection (and in jobs that use
+none), so absent/null is "no detections"; any other unexpected shape is Refused.
+A finding is flagged by existing at all: every finding for the job ID is a
+sensitive-data finding (including SensitiveData:S3Object/CustomIdentifier).
 """
 import base64
 import gzip
@@ -157,7 +168,7 @@ def _result_records(job_id):
 
 
 def _parse_result(rec, job_id):
-    """Return (key, status_code, flagged). Refused if any expected field is missing."""
+    """Return (key, status_code, managed_flagged, custom_flagged). Refused on missing/odd fields."""
     rec_job = _get(rec, "classificationDetails", "jobId")
     bucket = _get(rec, "resourcesAffected", "s3Bucket", "name")
     key = _get(rec, "resourcesAffected", "s3Object", "key")
@@ -178,23 +189,54 @@ def _parse_result(rec, job_id):
         raise Refused(f"result record for job {rec_job!r} found under job {job_id!r}")
     if bucket != RAW_BUCKET:
         raise Refused(f"result record for unexpected bucket {bucket!r}")
-    sensitive = _get(rec, "classificationDetails", "result", "sensitiveData")
-    if sensitive is not None and not isinstance(sensitive, list):
+    result = _get(rec, "classificationDetails", "result")
+    managed = _has_managed_detections(_get(result, "sensitiveData"))
+    custom = _has_custom_detections(_get(result, "customDataIdentifiers"))
+    return key, code, managed, custom
+
+
+def _has_managed_detections(sensitive):
+    if sensitive is None:
+        return False
+    if not isinstance(sensitive, list):
         raise Refused("result.sensitiveData is not a list")
-    return key, code, bool(sensitive)
+    return bool(sensitive)
+
+
+def _has_custom_detections(cdi):
+    """True if result.customDataIdentifiers reports any detection. Absent/null is False."""
+    if cdi is None:
+        return False
+    if not isinstance(cdi, dict):
+        raise Refused("result.customDataIdentifiers is not an object")
+    detections = cdi.get("detections")
+    total = cdi.get("totalCount")
+    if detections is not None and not isinstance(detections, list):
+        raise Refused("result.customDataIdentifiers.detections is not a list")
+    if total is not None and (isinstance(total, bool) or not isinstance(total, int) or total < 0):
+        raise Refused("result.customDataIdentifiers.totalCount is not a non-negative integer")
+    # Either signal flags the object: a nonzero total with an empty list is still a hit.
+    return bool(detections) or bool(total)
 
 
 def _analyze_results(job_id, raw_keys):
-    """Return (flagged_keys, statuses) from discovery results; Refused on gaps."""
+    """Return (flagged_keys, custom_keys, statuses) from discovery results; Refused on gaps.
+
+    flagged_keys is every object with a managed or custom detection; custom_keys is
+    the subset with a custom-identifier detection (for the summary counts only).
+    """
     statuses = {}  # key -> list of status codes
     flagged = set()
+    custom_keys = set()
     n_records = 0
     for rec in _result_records(job_id):
         n_records += 1
-        key, code, is_flagged = _parse_result(rec, job_id)
+        key, code, managed, custom = _parse_result(rec, job_id)
         statuses.setdefault(key, []).append(code)
-        if is_flagged:
+        if managed or custom:
             flagged.add(key)
+        if custom:
+            custom_keys.add(key)
     if n_records == 0:
         raise Refused("zero discovery result records parsed for this job")
 
@@ -210,7 +252,7 @@ def _analyze_results(job_id, raw_keys):
         problems.append(f"{len(not_complete)} key(s) with non-COMPLETE status (e.g. {not_complete[:3]})")
     if problems:
         raise Refused("discovery results check failed: " + "; ".join(problems))
-    return flagged, statuses
+    return flagged, custom_keys, statuses
 
 
 def _flagged_by_findings(job_id):
@@ -251,7 +293,7 @@ def lambda_handler(event, context):
         if not raw_keys:
             raise Refused("raw bucket is empty")
 
-        flagged_results, statuses = _analyze_results(job_id, raw_keys)
+        flagged_results, custom_results, statuses = _analyze_results(job_id, raw_keys)
         analyzed = sum(1 for codes in statuses.values() if all(c == "COMPLETE" for c in codes))
         if analyzed != len(raw_keys):
             raise Refused(f"analyzed objects {analyzed} != raw objects {len(raw_keys)}")
@@ -275,6 +317,7 @@ def lambda_handler(event, context):
         "analyzedComplete": analyzed,
         "findings": n_findings,
         "flaggedByResults": len(flagged_results),
+        "flaggedByCustomIdentifier": len(custom_results & raw_keys),
         "flaggedByFindings": len(flagged_findings),
         "flagged": len(flagged),
         "wouldCopy": len(to_copy),
