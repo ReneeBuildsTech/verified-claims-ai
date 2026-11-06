@@ -13,7 +13,7 @@ variable "phase" {
 variable "ttl" {
   description = "Time-to-live for resources, applied as the ttl default tag."
   type        = string
-  default     = "8h"
+  default     = "persistent"
 }
 
 variable "aws_region" {
