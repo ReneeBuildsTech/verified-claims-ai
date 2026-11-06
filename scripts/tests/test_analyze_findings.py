@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Offline tests for the parsing helpers in scripts/analyze_findings.py (no AWS, no boto3).
+
+Run: ~/.venvs/vca/bin/python -I scripts/tests/test_analyze_findings.py
+"""
+import gzip
+import importlib.util
+import json
+import unittest
+from pathlib import Path
+
+SPEC = importlib.util.spec_from_file_location(
+    "analyze_findings", Path(__file__).resolve().parent.parent / "analyze_findings.py")
+af = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(af)
+
+JOB = "job-1"
+
+
+def gz(*lines):
+    return gzip.compress("\n".join(lines).encode())
+
+
+class DetectionTypes(unittest.TestCase):
+    def test_collects_types_across_categories_once(self):
+        result = {"sensitiveData": [
+            {"category": "FINANCIAL_INFORMATION", "detections": [
+                {"type": "CREDIT_CARD_NUMBER", "count": 40}, {"type": "BANK_ACCOUNT_NUMBER", "count": 1}]},
+            {"category": "PERSONAL_INFORMATION", "detections": [
+                {"type": "CREDIT_CARD_NUMBER", "count": 2}]},
+        ]}
+        self.assertEqual(af.detection_types(result), {"CREDIT_CARD_NUMBER", "BANK_ACCOUNT_NUMBER"})
+
+    def test_missing_null_or_empty_sensitive_data(self):
+        for result in (None, {}, {"sensitiveData": None}, {"sensitiveData": []},
+                       {"sensitiveData": [{"category": "X"}]},
+                       {"sensitiveData": [{"detections": [{"count": 3}]}]}):
+            self.assertEqual(af.detection_types(result), set())
+
+
+class JsonlGz(unittest.TestCase):
+    def test_skips_blank_lines(self):
+        self.assertEqual(list(af.parse_jsonl_gz(gz('{"a":1}', "", '{"b":2}', ""))), [{"a": 1}, {"b": 2}])
+
+    def test_malformed_line_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "line 2"):
+            list(af.parse_jsonl_gz(gz('{"a":1}', "{not json")))
+
+    def test_non_object_line_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "not an object"):
+            list(af.parse_jsonl_gz(gz("[1,2]")))
+
+
+class RecordOrigin(unittest.TestCase):
+    def rec(self, job=None, origin=None):
+        cd = {}
+        if job is not None:
+            cd["jobId"] = job
+        if origin is not None:
+            cd["originType"] = origin
+        return {"classificationDetails": cd}
+
+    def test_classification(self):
+        self.assertEqual(af.record_origin(self.rec(JOB, "SENSITIVE_DATA_DISCOVERY_JOB"), JOB), "this-job")
+        self.assertEqual(af.record_origin(self.rec("other"), JOB), "other-job")
+        self.assertEqual(af.record_origin(self.rec(origin="AUTOMATED_SENSITIVE_DATA_DISCOVERY"), JOB),
+                         "automated-discovery")
+        self.assertEqual(af.record_origin({}, JOB), "automated-discovery")
+        self.assertEqual(af.record_origin(self.rec(origin="SENSITIVE_DATA_DISCOVERY_JOB"), JOB), "unknown")
+
+
+class Dig(unittest.TestCase):
+    def test_distinguishes_absent_from_empty(self):
+        rec = {"a": {"b": []}, "c": None}
+        self.assertEqual(af.dig(rec, "a.b"), (True, []))
+        self.assertEqual(af.dig(rec, "c"), (True, None))
+        self.assertEqual(af.dig(rec, "a.x"), (False, None))
+        self.assertEqual(af.dig(rec, "c.d"), (False, None))
+
+
+class Reconcile(unittest.TestCase):
+    MANIFEST = {
+        "CLM-1": {"card_number", "routing_number"},
+        "CLM-2": {"bank_account"},
+        "CLM-3": set(),
+        "CLM-4": set(),
+        "CLM-5": {"card_number"},
+    }
+    TYPES = ["card_number", "bank_account", "routing_number"]
+
+    def test_missed_false_positives_and_extras(self):
+        per_object = {
+            "CLM-1.json": {"CREDIT_CARD_NUMBER"},                         # routing missed
+            "CLM-2.json": {"BANK_ACCOUNT_NUMBER", "CREDIT_CARD_NUMBER"},  # card not planted
+            "CLM-3.json": {"BANK_ACCOUNT_NUMBER"},                        # clean but flagged
+            "CLM-4.json": set(),                                          # clean, not flagged
+            "CLM-9.json": {"SOMETHING_ELSE"},                             # not in manifest, unmapped
+        }
+        r = af.reconcile(self.MANIFEST, per_object, self.TYPES)
+        self.assertEqual(r["types"]["card_number"]["planted"], 2)
+        self.assertEqual(r["types"]["card_number"]["flagged"], 1)
+        self.assertEqual(r["types"]["card_number"]["missed"], ["CLM-5"])
+        self.assertEqual(r["types"]["card_number"]["detected_not_planted"], ["CLM-2"])
+        self.assertEqual(r["types"]["bank_account"]["missed"], [])
+        self.assertEqual(r["types"]["bank_account"]["detected_not_planted"], ["CLM-3"])
+        self.assertEqual(r["types"]["routing_number"]["missed"], ["CLM-1"])
+        self.assertEqual(r["clean_flagged"], ["CLM-3"])
+        self.assertEqual(r["unknown_keys"], ["CLM-9"])
+        self.assertEqual(r["unmapped_only"], {"CLM-9": ["SOMETHING_ELSE"]})
+
+    def test_claim_id_strips_prefix_and_extension(self):
+        self.assertEqual(af.claim_id("CLM-2025-000001.json"), "CLM-2025-000001")
+        self.assertEqual(af.claim_id("dir/CLM-2025-000001.json"), "CLM-2025-000001")
+        self.assertEqual(af.claim_id("noext"), "noext")
+
+
+if __name__ == "__main__":
+    unittest.main()
