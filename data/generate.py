@@ -7,7 +7,9 @@ Output (deterministic: fixed seed, fixed reference dates):
 
 ~60% of claims (300) carry planted sensitive fields, each with a realistic
 keyword label so Macie's keyword-dependent detectors can fire:
-  card_number, bank_account (10-17 digits), routing_number, health_insurance_id
+  card_number, bank_account (10-17 digits), routing_number,
+  health_id_mbi (Medicare Beneficiary Identifier), health_id_commercial
+  (commercial plan member ID: 3 uppercase letters + 9 digits; no Macie detector)
 ~40% (200) carry only claim number, policy number, loss date and a neutral
 adjuster note.
 
@@ -32,7 +34,7 @@ N_SENSITIVE = 300  # 60%
 LOSS_DATE_START = date(2025, 1, 1)  # fixed reference dates for Faker date helpers
 LOSS_DATE_END = date(2025, 12, 31)
 
-TYPES = ["card_number", "bank_account", "routing_number", "health_insurance_id"]
+TYPES = ["card_number", "bank_account", "routing_number", "health_id_mbi", "health_id_commercial"]
 
 HERE = Path(__file__).resolve().parent
 OUT_DIR = HERE / "out"
@@ -96,6 +98,12 @@ def mbi(rng: random.Random) -> str:
     return f"{s[:4]}-{s[4:7]}-{s[7:]}"
 
 
+def commercial_member_id(rng: random.Random) -> str:
+    """Three uppercase letters + nine digits, e.g. KQT482916037."""
+    letters = "".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ") for _ in range(3))
+    return letters + "".join(str(rng.randint(0, 9)) for _ in range(9))
+
+
 def make_value(kind: str, fake: Faker, rng: random.Random) -> str:
     """Return a labeled string value; the keyword label sits next to the value."""
     if kind == "card_number":
@@ -107,8 +115,10 @@ def make_value(kind: str, fake: Faker, rng: random.Random) -> str:
         return f"Bank account: {digits}"
     if kind == "routing_number":
         return f"Bank routing number: {routing_number(rng)}"
-    if kind == "health_insurance_id":
+    if kind == "health_id_mbi":
         return f"Health insurance ID (Medicare beneficiary identifier): {mbi(rng)}"
+    if kind == "health_id_commercial":
+        return f"Member ID (commercial plan): {commercial_member_id(rng)}"
     raise ValueError(kind)
 
 
@@ -124,6 +134,9 @@ FORBIDDEN = {
     "phone": re.compile(r"\(?\b\d{3}\)?[-. ]\d{3}[-. ]\d{4}\b"),
     "dob-label": re.compile(r"birth|dob", re.I),
 }
+COMMERCIAL_VALUE = re.compile(r"^Member ID \(commercial plan\): ([A-Z]{3}[0-9]{9})$")
+MBI_VALUE = re.compile(r"^[1-9][A-Z0-9]{2}[0-9][A-Z][A-Z0-9][0-9][A-Z]{2}[0-9]{2}$")
+HICN_VALUE = re.compile(r"^[0-9]{9}[A-Z0-9]{1,2}$")
 
 
 def main() -> None:
@@ -162,6 +175,17 @@ def main() -> None:
         for name, pat in FORBIDDEN.items():
             if pat.search(text):
                 raise SystemExit(f"FORBIDDEN pattern {name!r} in {path.name}")
+        claim = json.loads(text)
+        if "health_id_commercial" in claim:
+            value = claim["health_id_commercial"]
+            m = COMMERCIAL_VALUE.match(value)
+            if not m:
+                raise SystemExit(f"bad commercial ID format in {path.name}: {value!r}")
+            raw = m.group(1)
+            if MBI_VALUE.match(raw) or HICN_VALUE.match(raw) or raw.isdigit():
+                raise SystemExit(f"commercial ID looks like MBI/HICN/digits-only: {path.name}")
+            if re.search(r"medicare|beneficiary", value, re.I):
+                raise SystemExit(f"commercial label uses Medicare/beneficiary: {path.name}")
 
     counts = {t: sum(t in v for v in manifest.values()) for t in TYPES}
     summary = {
