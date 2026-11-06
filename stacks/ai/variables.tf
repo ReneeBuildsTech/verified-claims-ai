@@ -7,7 +7,7 @@ variable "project" {
 variable "phase" {
   description = "Build phase, applied as the phase default tag."
   type        = string
-  default     = "scaffold"
+  default     = "ai-data-macie"
 }
 
 variable "ttl" {
@@ -20,4 +20,21 @@ variable "aws_region" {
   description = "AWS region to deploy into."
   type        = string
   default     = "us-east-1"
+}
+
+variable "run_macie_job" {
+  description = "Create and start the one-time Macie classification job against the raw bucket. Leave false until the raw bucket is populated."
+  type        = bool
+  default     = false
+}
+
+variable "macie_status" {
+  description = "Macie session status. ENABLED, or PAUSED to suspend Macie in place without disabling it."
+  type        = string
+  default     = "ENABLED"
+
+  validation {
+    condition     = contains(["ENABLED", "PAUSED"], var.macie_status)
+    error_message = "macie_status must be ENABLED or PAUSED."
+  }
 }
