@@ -10,6 +10,7 @@
 # create (idempotent):
 #   1. If a non-cancelled job named JOB_NAME tagged stack=TAG_STACK already exists
 #      (any status, including COMPLETE), reuse it. No second job is created.
+#      (Tags are read with describe-classification-job; list summaries have none.)
 #   2. Otherwise create one with a fixed --client-token and explicit
 #      --sampling-percentage 100.
 #   3. Write the job ID to the SSM parameter SSM_PARAM (the Lambda requires the
@@ -24,17 +25,30 @@ set -euo pipefail
 
 : "${ACTION:?}" "${JOB_NAME:?}" "${RAW_BUCKET:?}" "${ACCOUNT_ID:?}" "${AWS_REGION:?}" "${TAG_STACK:?}"
 
-jobs_by_name() { # $1 = JMESPath status predicate
+# ListClassificationJobs summaries carry no tags, so tags cannot be filtered
+# there. List candidates by name (EQ) and status predicate, then confirm each with
+# DescribeClassificationJob and keep only jobs tagged stack=TAG_STACK.
+candidate_ids() { # $1 = JMESPath status predicate
   aws macie2 list-classification-jobs \
     --filter-criteria "{\"includes\":[{\"comparator\":\"EQ\",\"key\":\"name\",\"values\":[\"${JOB_NAME}\"]}]}" \
-    --query "items[?tags.stack=='${TAG_STACK}' && ($1)].jobId" \
-    --output text
+    --query "items[?($1)].jobId" \
+    --output text | tr '\t' '\n' | grep -v '^None$' || true
+}
+
+jobs_by_name() { # $1 = JMESPath status predicate; prints ids of this stack's jobs
+  local id tag
+  for id in $(candidate_ids "$1"); do
+    tag="$(aws macie2 describe-classification-job --job-id "$id" --query 'tags.stack' --output text)"
+    if [ "$tag" = "$TAG_STACK" ]; then
+      echo "$id"
+    fi
+  done
 }
 
 case "$ACTION" in
   create)
     : "${CLIENT_TOKEN:?}" "${SSM_PARAM:?}" "${TAG_PROJECT:?}"
-    existing="$(jobs_by_name "jobStatus!='CANCELLED'" | tr '\t' '\n' | grep -v '^None$' || true)"
+    existing="$(jobs_by_name "jobStatus!='CANCELLED'")"
     if [ "$(printf '%s' "$existing" | grep -c .)" -gt 1 ]; then
       echo "more than one job named ${JOB_NAME} tagged stack=${TAG_STACK}: ${existing}; resolve manually" >&2
       exit 1
@@ -70,8 +84,7 @@ case "$ACTION" in
     echo "wrote ${job_id} to SSM parameter ${SSM_PARAM}"
     ;;
   cancel)
-    ids="$(jobs_by_name "jobStatus=='RUNNING'||jobStatus=='PAUSED'||jobStatus=='USER_PAUSED'||jobStatus=='IDLE'" \
-      | tr '\t' '\n' | grep -v '^None$' || true)"
+    ids="$(jobs_by_name "jobStatus=='RUNNING'||jobStatus=='PAUSED'||jobStatus=='USER_PAUSED'||jobStatus=='IDLE'")"
     if [ -z "$ids" ]; then
       echo "no active job named ${JOB_NAME} (stack=${TAG_STACK}); nothing to cancel"
       exit 0
