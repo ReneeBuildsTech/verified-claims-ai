@@ -10,10 +10,14 @@ Fixtures are structure-only: synthetic labels, no data values.
 """
 import base64
 import gzip
+import importlib.util
 import json
 import os
 import unittest
+from pathlib import Path
 from unittest import mock
+
+from botocore.exceptions import ClientError
 
 os.environ.update(
     RAW_BUCKET="raw",
@@ -451,6 +455,93 @@ class MixedJobPrefixTests(Base):
         env = Env(extra_result_files={near: self.other_job_records()})
         out = h.lambda_handler({"jobId": JOB}, None)
         self.assertEqual((out["raw"], out["analyzedComplete"]), (10, 10))
+
+
+class CopyGuardTests(Base):
+    """The real-run path: post-copy verification, copy failures, and COPY_ENABLED parsing."""
+
+    def run_expecting(self, exc, contains=""):
+        with mock.patch.object(h, "log") as log:
+            with self.assertRaises(exc) as cm:
+                h.lambda_handler({"jobId": JOB}, None)
+        self.assertIn(contains, str(cm.exception))
+        # An exception means no summary was returned; also no "DONE"/COPIED log line.
+        self.assertFalse(any(c.args and str(c.args[0]).startswith("DONE") for c in log.info.call_args_list))
+
+    def test_flagged_key_present_in_cleared_after_copy_raises(self):
+        env = Env()
+        copy = h.s3.copy_object.side_effect
+
+        def leaky(**kw):  # a flagged object shows up in cleared (bad copy / pre-existing object)
+            copy(**kw)
+            env.cleared.add("k1")  # k1 is flagged
+
+        h.s3.copy_object.side_effect = leaky
+        self.run_expecting(RuntimeError, "flagged keys present in cleared")
+        self.assertIn("k1", env.cleared)
+
+    def test_key_missing_from_cleared_after_copy_raises(self):
+        env = Env()
+        copy = h.s3.copy_object.side_effect
+
+        def lossy(**kw):  # the copy "succeeds" but the object never lands in cleared
+            if kw["Key"] != "k3":
+                copy(**kw)
+
+        h.s3.copy_object.side_effect = lossy
+        self.run_expecting(RuntimeError, "keys missing from cleared after copy")
+        self.assertNotIn("k3", env.cleared)
+
+    def test_copy_object_client_error_propagates(self):
+        env = Env()
+        copy = h.s3.copy_object.side_effect
+
+        def denied(**kw):
+            if kw["Key"] == "k5":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "CopyObject")
+            copy(**kw)
+
+        h.s3.copy_object.side_effect = denied
+        self.run_expecting(ClientError, "AccessDenied")
+        self.assertNotIn("k5", env.cleared)
+
+    def test_flagged_keys_are_never_passed_to_copy_object(self):
+        env = Env()
+        h.lambda_handler({"jobId": JOB}, None)
+        copied = {c.kwargs["Key"] for c in h.s3.copy_object.call_args_list}
+        self.assertEqual(copied, set(RAW) - FLAG)
+        self.assertEqual(copied & FLAG, set())
+
+
+class CopyEnabledParsing(unittest.TestCase):
+    """COPY_ENABLED is read at import time, so load a fresh copy of handler.py per value.
+
+    Only "true" (case-insensitive, surrounding whitespace ignored) enables copying.
+    """
+
+    HANDLER = Path(__file__).resolve().parent / "handler.py"
+
+    def load(self, **env):
+        base = {k: v for k, v in os.environ.items() if k != "COPY_ENABLED"}
+        base.update(env)
+        with mock.patch.dict(os.environ, base, clear=True):
+            spec = importlib.util.spec_from_file_location("handler_copy_parse", self.HANDLER)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        return mod
+
+    def test_enabling_values(self):
+        for value in ("true", "True", " TRUE ", "TRUE", "tRuE", "\ttrue\n"):
+            with self.subTest(value=value):
+                self.assertIs(self.load(COPY_ENABLED=value).COPY_ENABLED, True)
+
+    def test_non_enabling_values(self):
+        for value in ("1", "yes", "y", "on", "", " ", "false", "False", "0", "truee", "t", "enabled"):
+            with self.subTest(value=value):
+                self.assertIs(self.load(COPY_ENABLED=value).COPY_ENABLED, False)
+
+    def test_unset_variable_does_not_enable(self):
+        self.assertIs(self.load().COPY_ENABLED, False)  # load() strips any inherited value
 
 
 if __name__ == "__main__":
