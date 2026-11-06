@@ -9,8 +9,27 @@ locals {
 
   results_prefix = "discovery-results/"
   macie_job_name = "${var.project}-raw-scan"
-  job_tag_key    = "stack"
-  job_tag_value  = "ai"
+  job_tag_value  = "ai" # stack=ai tag on the Macie job; used by scripts/macie_job.sh
+
+  # Fixed idempotency token for create-classification-job. If a job created with
+  # it is ever cancelled, bump the suffix to allow a fresh job.
+  macie_job_token = "${var.project}-raw-scan-v1"
+
+  # SSM parameter holding the Macie job ID. Terraform creates it with a
+  # placeholder; scripts/macie_job.sh writes the real ID; the Lambda requires
+  # the event jobId to equal it.
+  job_id_param       = "/${var.project}/ai/macie-job-id"
+  job_id_placeholder = "PLACEHOLDER-NOT-SET"
+
+  # ARNs built from names (not resource attributes) so the Lambda role policy is
+  # known at plan time. The only value unknown until apply is the KMS key ARN.
+  lambda_name          = "${var.project}-raw-to-cleared"
+  raw_arn              = "arn:aws:s3:::${local.raw_bucket}"
+  cleared_arn          = "arn:aws:s3:::${local.cleared_bucket}"
+  results_arn          = "arn:aws:s3:::${local.results_bucket}"
+  macie_log_group_arn  = "arn:aws:logs:${var.aws_region}:${local.account_id}:log-group:/aws/macie/classificationjobs"
+  lambda_log_group_arn = "arn:aws:logs:${var.aws_region}:${local.account_id}:log-group:/aws/lambda/${var.project}-raw-to-cleared"
+  job_id_param_arn     = "arn:aws:ssm:${var.aws_region}:${local.account_id}:parameter${local.job_id_param}"
 
   # Macie writes job events to this log group (created automatically if absent).
   # Source: https://docs.aws.amazon.com/macie/latest/user/discovery-jobs-monitor-cw-logs-configure.html

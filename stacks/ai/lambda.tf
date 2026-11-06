@@ -9,7 +9,7 @@ data "archive_file" "lambda" {
 }
 
 resource "aws_cloudwatch_log_group" "lambda" {
-  name              = "/aws/lambda/${var.project}-raw-to-cleared"
+  name              = "/aws/lambda/${local.lambda_name}"
   retention_in_days = 14
 }
 
@@ -31,7 +31,7 @@ data "aws_iam_policy_document" "lambda_trust" {
 }
 
 resource "aws_iam_role" "lambda" {
-  name               = "${var.project}-raw-to-cleared"
+  name               = local.lambda_name
   assume_role_policy = data.aws_iam_policy_document.lambda_trust.json
 }
 
@@ -39,13 +39,19 @@ data "aws_iam_policy_document" "lambda" {
   statement {
     sid       = "OwnLogs"
     actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
-    resources = ["${aws_cloudwatch_log_group.lambda.arn}:*"]
+    resources = ["${local.lambda_log_group_arn}:*"]
   }
 
   statement {
     sid       = "ReadMacieJobLog"
     actions   = ["logs:FilterLogEvents"]
-    resources = [aws_cloudwatch_log_group.macie_jobs.arn, "${aws_cloudwatch_log_group.macie_jobs.arn}:*"]
+    resources = [local.macie_log_group_arn, "${local.macie_log_group_arn}:*"]
+  }
+
+  statement {
+    sid       = "ReadRegisteredJobId"
+    actions   = ["ssm:GetParameter"]
+    resources = [local.job_id_param_arn]
   }
 
   statement {
@@ -64,25 +70,25 @@ data "aws_iam_policy_document" "lambda" {
   statement {
     sid       = "ListRawAndCleared"
     actions   = ["s3:ListBucket"]
-    resources = [aws_s3_bucket.raw.arn, aws_s3_bucket.cleared.arn]
+    resources = [local.raw_arn, local.cleared_arn]
   }
 
   statement {
     sid       = "ReadRaw"
     actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.raw.arn}/*"]
+    resources = ["${local.raw_arn}/*"]
   }
 
   statement {
     sid       = "WriteCleared"
     actions   = ["s3:PutObject"]
-    resources = ["${aws_s3_bucket.cleared.arn}/*"]
+    resources = ["${local.cleared_arn}/*"]
   }
 
   statement {
     sid       = "ListResults"
     actions   = ["s3:ListBucket"]
-    resources = [aws_s3_bucket.results.arn]
+    resources = [local.results_arn]
 
     condition {
       test     = "StringLike"
@@ -94,7 +100,7 @@ data "aws_iam_policy_document" "lambda" {
   statement {
     sid       = "ReadResults"
     actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.results.arn}/${local.results_prefix}*"]
+    resources = ["${local.results_arn}/${local.results_prefix}*"]
   }
 
   statement {
@@ -117,7 +123,7 @@ resource "aws_iam_role_policy" "lambda" {
 }
 
 resource "aws_lambda_function" "raw_to_cleared" {
-  function_name    = "${var.project}-raw-to-cleared"
+  function_name    = local.lambda_name
   role             = aws_iam_role.lambda.arn
   runtime          = "python3.12"
   architectures    = ["arm64"]
@@ -129,15 +135,15 @@ resource "aws_lambda_function" "raw_to_cleared" {
 
   environment {
     variables = {
-      RAW_BUCKET      = aws_s3_bucket.raw.id
-      CLEARED_BUCKET  = aws_s3_bucket.cleared.id
-      RESULTS_BUCKET  = aws_s3_bucket.results.id
-      RESULTS_PREFIX  = local.results_prefix
-      MACIE_JOB_NAME  = local.macie_job_name
-      MACIE_LOG_GROUP = local.macie_log_group
-      ACCOUNT_ID      = local.account_id
-      JOB_TAG_KEY     = local.job_tag_key
-      JOB_TAG_VALUE   = local.job_tag_value
+      RAW_BUCKET         = aws_s3_bucket.raw.id
+      CLEARED_BUCKET     = aws_s3_bucket.cleared.id
+      RESULTS_BUCKET     = aws_s3_bucket.results.id
+      RESULTS_PREFIX     = local.results_prefix
+      MACIE_LOG_GROUP    = local.macie_log_group
+      ACCOUNT_ID         = local.account_id
+      JOB_ID_PARAM       = local.job_id_param
+      JOB_ID_PLACEHOLDER = local.job_id_placeholder
+      COPY_ENABLED       = tostring(var.copy_enabled)
     }
   }
 

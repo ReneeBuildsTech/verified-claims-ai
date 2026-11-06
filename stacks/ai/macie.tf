@@ -82,6 +82,11 @@ resource "aws_kms_alias" "results" {
 resource "terraform_data" "export_config_guard" {
   triggers_replace = [aws_macie2_account.this.id]
 
+  # Ordering: Macie account -> automated discovery verified DISABLED -> everything
+  # else Macie-related. If discovery does not read back DISABLED the apply fails
+  # here and nothing downstream (results repository, job) is created.
+  depends_on = [terraform_data.automated_discovery_off]
+
   provisioner "local-exec" {
     command     = "${path.module}/../../scripts/macie_export_guard.sh"
     environment = { AWS_REGION = var.aws_region }
@@ -102,6 +107,19 @@ resource "aws_macie2_classification_export_configuration" "this" {
   ]
 }
 
+# ---- Job ID registry ----
+# Created with a placeholder; scripts/macie_job.sh overwrites the value with the
+# real job ID. ignore_changes keeps Terraform from reverting it.
+resource "aws_ssm_parameter" "macie_job_id" {
+  name  = local.job_id_param
+  type  = "String"
+  value = local.job_id_placeholder
+
+  lifecycle {
+    ignore_changes = [value]
+  }
+}
+
 # ---- Job event log group ----
 # Macie writes to this exact name and uses it if it already exists.
 resource "aws_cloudwatch_log_group" "macie_jobs" {
@@ -116,24 +134,28 @@ resource "terraform_data" "macie_job" {
   count = var.run_macie_job ? 1 : 0
 
   input = {
-    job_name   = local.macie_job_name
-    raw_bucket = aws_s3_bucket.raw.id
-    account_id = local.account_id
-    region     = var.aws_region
-    project    = var.project
-    stack      = local.job_tag_value
+    job_name     = local.macie_job_name
+    raw_bucket   = aws_s3_bucket.raw.id
+    account_id   = local.account_id
+    region       = var.aws_region
+    project      = var.project
+    stack        = local.job_tag_value
+    client_token = local.macie_job_token
+    ssm_param    = local.job_id_param
   }
 
   provisioner "local-exec" {
     command = "${path.module}/../../scripts/macie_job.sh"
     environment = {
-      ACTION      = "create"
-      JOB_NAME    = self.input.job_name
-      RAW_BUCKET  = self.input.raw_bucket
-      ACCOUNT_ID  = self.input.account_id
-      AWS_REGION  = self.input.region
-      TAG_PROJECT = self.input.project
-      TAG_STACK   = self.input.stack
+      ACTION       = "create"
+      JOB_NAME     = self.input.job_name
+      RAW_BUCKET   = self.input.raw_bucket
+      ACCOUNT_ID   = self.input.account_id
+      AWS_REGION   = self.input.region
+      TAG_PROJECT  = self.input.project
+      TAG_STACK    = self.input.stack
+      CLIENT_TOKEN = self.input.client_token
+      SSM_PARAM    = self.input.ssm_param
     }
   }
 
@@ -159,5 +181,6 @@ resource "terraform_data" "macie_job" {
     aws_lambda_permission.macie_logs,
     aws_cloudwatch_log_subscription_filter.job_completed,
     aws_s3_bucket_policy.raw,
+    aws_ssm_parameter.macie_job_id,
   ]
 }

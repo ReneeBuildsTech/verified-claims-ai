@@ -28,6 +28,12 @@ variable "run_macie_job" {
   default     = false
 }
 
+variable "copy_enabled" {
+  description = "When false (default) the Lambda runs every guard and logs raw/flagged/would-copy counts and its decision, but copies nothing. Set true only after the finding/result field paths are validated against real Macie output."
+  type        = bool
+  default     = false
+}
+
 variable "macie_status" {
   description = "Macie session status. ENABLED, or PAUSED to suspend Macie in place without disabling it."
   type        = string

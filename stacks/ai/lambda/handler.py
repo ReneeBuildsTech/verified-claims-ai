@@ -7,6 +7,9 @@ re-runs, invoke with {"jobId": "<id>"}; every guard below still applies.
 Fail-closed: all checks run before the first copy. Any doubt raises Refused
 and nothing is copied. Every list/describe call paginates.
 
+COPY_ENABLED=false (dry run): every guard runs and the raw / flagged /
+would-copy counts and the decision are logged, but nothing is copied.
+
 Flagged objects (any sensitive-data detection, from discovery results or
 findings) are dropped whole: they are never copied to cleared.
 """
@@ -26,12 +29,11 @@ RAW_BUCKET = os.environ["RAW_BUCKET"]
 CLEARED_BUCKET = os.environ["CLEARED_BUCKET"]
 RESULTS_BUCKET = os.environ["RESULTS_BUCKET"]
 RESULTS_PREFIX = os.environ["RESULTS_PREFIX"]  # e.g. "discovery-results/"
-MACIE_JOB_NAME = os.environ["MACIE_JOB_NAME"]
 MACIE_LOG_GROUP = os.environ["MACIE_LOG_GROUP"]
 ACCOUNT_ID = os.environ["ACCOUNT_ID"]
-REGION = os.environ["AWS_REGION"]
-JOB_TAG_KEY = os.environ["JOB_TAG_KEY"]
-JOB_TAG_VALUE = os.environ["JOB_TAG_VALUE"]
+JOB_ID_PARAM = os.environ["JOB_ID_PARAM"]  # SSM parameter holding this stack's job ID
+JOB_ID_PLACEHOLDER = os.environ["JOB_ID_PLACEHOLDER"]
+COPY_ENABLED = os.environ.get("COPY_ENABLED", "false").strip().lower() == "true"
 
 # BUCKET_MATCHED_THE_CRITERIA is a job *status* event that happens to share the
 # BUCKET_ prefix; it is not an error. Everything else under ACCOUNT_* / BUCKET_*
@@ -41,10 +43,25 @@ BENIGN_PREFIXED_EVENTS = {"BUCKET_MATCHED_THE_CRITERIA"}
 macie = boto3.client("macie2")
 logs = boto3.client("logs")
 s3 = boto3.client("s3")
+ssm = boto3.client("ssm")
 
 
 class Refused(Exception):
     """A guard failed; nothing was copied."""
+
+
+def _paginate(client, operation, result_key, **kwargs):
+    for page in client.get_paginator(operation).paginate(**kwargs):
+        yield from page.get(result_key, [])
+
+
+def _get(obj, *path):
+    """Walk nested dicts; return None if any step is missing."""
+    for p in path:
+        if not isinstance(obj, dict) or p not in obj:
+            return None
+        obj = obj[p]
+    return obj
 
 
 def _job_id_from_event(event):
@@ -65,30 +82,25 @@ def _job_id_from_event(event):
     raise Refused("event carries no jobId")
 
 
-def _check_job(job_id):
+def _check_job_identity(job_id):
+    """The event's jobId must equal the ID stored in SSM by the job script."""
+    try:
+        expected = ssm.get_parameter(Name=JOB_ID_PARAM)["Parameter"]["Value"]
+    except ClientError as e:
+        raise Refused(f"cannot read SSM parameter {JOB_ID_PARAM}: {e}") from e
+    if not expected or expected == JOB_ID_PLACEHOLDER:
+        raise Refused(f"SSM parameter {JOB_ID_PARAM} still holds the placeholder; no job registered")
+    if job_id != expected:
+        raise Refused(f"event jobId {job_id!r} != registered job {expected!r}")
+
+
+def _check_job_status(job_id):
     try:
         job = macie.describe_classification_job(jobId=job_id)
     except ClientError as e:
         raise Refused(f"cannot describe job {job_id}: {e}") from e
-    problems = []
     if job.get("jobStatus") != "COMPLETE":
-        problems.append(f"jobStatus is {job.get('jobStatus')!r}, not COMPLETE")
-    if job.get("name") != MACIE_JOB_NAME:
-        problems.append(f"job name {job.get('name')!r} is not {MACIE_JOB_NAME!r}")
-    if (job.get("tags") or {}).get(JOB_TAG_KEY) != JOB_TAG_VALUE:
-        problems.append(f"job lacks tag {JOB_TAG_KEY}={JOB_TAG_VALUE}")
-    if job.get("jobType") != "ONE_TIME":
-        problems.append(f"jobType is {job.get('jobType')!r}")
-    defs = job.get("s3JobDefinition", {}).get("bucketDefinitions", [])
-    if defs != [{"accountId": ACCOUNT_ID, "buckets": [RAW_BUCKET]}]:
-        problems.append(f"job scope is not exactly the raw bucket: {defs}")
-    if job.get("s3JobDefinition", {}).get("bucketCriteria"):
-        problems.append("job uses runtime bucket criteria")
-    if job.get("managedDataIdentifierSelector") != "ALL":
-        problems.append(f"managedDataIdentifierSelector is {job.get('managedDataIdentifierSelector')!r}")
-    if problems:
-        raise Refused("job check failed: " + "; ".join(problems))
-    return job
+        raise Refused(f"jobStatus is {job.get('jobStatus')!r}, not COMPLETE")
 
 
 def _job_events(job_id):
@@ -126,11 +138,6 @@ def _check_job_log(job_id):
     return len(events)
 
 
-def _paginate(client, operation, result_key, **kwargs):
-    for page in client.get_paginator(operation).paginate(**kwargs):
-        yield from page.get(result_key, [])
-
-
 def _raw_keys():
     return {o["Key"] for o in _paginate(s3, "list_objects_v2", "Contents", Bucket=RAW_BUCKET)}
 
@@ -149,29 +156,49 @@ def _result_records(job_id):
                 yield json.loads(line)
 
 
+def _parse_result(rec, job_id):
+    """Return (key, status_code, flagged). Refused if any expected field is missing."""
+    rec_job = _get(rec, "classificationDetails", "jobId")
+    bucket = _get(rec, "resourcesAffected", "s3Bucket", "name")
+    key = _get(rec, "resourcesAffected", "s3Object", "key")
+    code = _get(rec, "classificationDetails", "result", "status", "code")
+    missing = [
+        name
+        for name, val in (
+            ("classificationDetails.jobId", rec_job),
+            ("resourcesAffected.s3Bucket.name", bucket),
+            ("resourcesAffected.s3Object.key", key),
+            ("classificationDetails.result.status.code", code),
+        )
+        if not isinstance(val, str) or not val
+    ]
+    if missing:
+        raise Refused(f"result record lacks expected field(s) {missing}")
+    if rec_job != job_id:
+        raise Refused(f"result record for job {rec_job!r} found under job {job_id!r}")
+    if bucket != RAW_BUCKET:
+        raise Refused(f"result record for unexpected bucket {bucket!r}")
+    sensitive = _get(rec, "classificationDetails", "result", "sensitiveData")
+    if sensitive is not None and not isinstance(sensitive, list):
+        raise Refused("result.sensitiveData is not a list")
+    return key, code, bool(sensitive)
+
+
 def _analyze_results(job_id, raw_keys):
     """Return (flagged_keys, statuses) from discovery results; Refused on gaps."""
     statuses = {}  # key -> list of status codes
     flagged = set()
-    foreign = set()
+    n_records = 0
     for rec in _result_records(job_id):
-        cd = rec.get("classificationDetails", {})
-        if cd.get("jobId") != job_id:
-            continue
-        aff = rec.get("resourcesAffected", {})
-        bucket = aff.get("s3Bucket", {}).get("name")
-        key = aff.get("s3Object", {}).get("key")
-        if bucket != RAW_BUCKET or key is None:
-            foreign.add((bucket, key))
-            continue
-        result = cd.get("result", {})
-        statuses.setdefault(key, []).append(result.get("status", {}).get("code"))
-        if result.get("sensitiveData"):
+        n_records += 1
+        key, code, is_flagged = _parse_result(rec, job_id)
+        statuses.setdefault(key, []).append(code)
+        if is_flagged:
             flagged.add(key)
+    if n_records == 0:
+        raise Refused("zero discovery result records parsed for this job")
 
     problems = []
-    if foreign:
-        problems.append(f"{len(foreign)} result record(s) for unexpected bucket/key")
     missing = sorted(raw_keys - statuses.keys())
     if missing:
         problems.append(f"{len(missing)} raw key(s) have no discovery result (e.g. {missing[:3]})")
@@ -187,31 +214,37 @@ def _analyze_results(job_id, raw_keys):
 
 
 def _flagged_by_findings(job_id):
-    ids = [
-        i
-        for i in _paginate(
+    ids = list(
+        _paginate(
             macie,
             "list_findings",
             "findingIds",
-            findingCriteria={
-                "criterion": {"classificationDetails.jobId": {"eq": [job_id]}}
-            },
+            findingCriteria={"criterion": {"classificationDetails.jobId": {"eq": [job_id]}}},
         )
-    ]
+    )
     keys = set()
+    returned = 0
     for start in range(0, len(ids), 50):  # GetFindings accepts up to 50 ids
         for f in macie.get_findings(findingIds=ids[start : start + 50])["findings"]:
-            aff = f.get("resourcesAffected", {})
-            if aff.get("s3Bucket", {}).get("name") == RAW_BUCKET:
-                keys.add(aff["s3Object"]["key"])
+            returned += 1
+            bucket = _get(f, "resourcesAffected", "s3Bucket", "name")
+            key = _get(f, "resourcesAffected", "s3Object", "key")
+            if not isinstance(bucket, str) or not isinstance(key, str) or not key:
+                raise Refused("finding lacks resourcesAffected.s3Bucket.name / s3Object.key")
+            if bucket != RAW_BUCKET:
+                raise Refused(f"finding for unexpected bucket {bucket!r}")
+            keys.add(key)
+    if ids and (returned != len(ids) or not keys):
+        raise Refused(f"{len(ids)} finding(s) listed but {returned} returned / {len(keys)} key(s) parsed")
     return keys, len(ids)
 
 
 def lambda_handler(event, context):
     try:
         job_id = _job_id_from_event(event)
-        log.info("checking job %s", job_id)
-        _check_job(job_id)
+        log.info("checking job %s (COPY_ENABLED=%s)", job_id, COPY_ENABLED)
+        _check_job_identity(job_id)
+        _check_job_status(job_id)
         n_events = _check_job_log(job_id)
 
         raw_keys = _raw_keys()
@@ -224,11 +257,34 @@ def lambda_handler(event, context):
             raise Refused(f"analyzed objects {analyzed} != raw objects {len(raw_keys)}")
 
         flagged_findings, n_findings = _flagged_by_findings(job_id)
+        # Every finding must be visible in the parsed results; a gap means the
+        # result-record parsing is missing detections, so do not trust it.
+        unseen = sorted(flagged_findings - flagged_results)
+        if unseen:
+            raise Refused(f"{len(unseen)} finding key(s) not flagged by parsed results (e.g. {unseen[:3]})")
         flagged = (flagged_results | flagged_findings) & raw_keys
         to_copy = sorted(raw_keys - flagged)
     except Refused as e:
         log.error("REFUSED: %s", e)
         raise
+
+    summary = {
+        "jobId": job_id,
+        "jobLogEvents": n_events,
+        "raw": len(raw_keys),
+        "analyzedComplete": analyzed,
+        "findings": n_findings,
+        "flaggedByResults": len(flagged_results),
+        "flaggedByFindings": len(flagged_findings),
+        "flagged": len(flagged),
+        "wouldCopy": len(to_copy),
+    }
+
+    if not COPY_ENABLED:
+        summary["decision"] = "DRY_RUN_NO_COPY"
+        log.info("DRY RUN: all guards passed; would copy %d of %d, nothing copied. %s", len(to_copy), len(raw_keys), json.dumps(summary))
+        return summary
+
     # All guards passed. Copy only unflagged objects; flagged files are dropped whole.
     for key in to_copy:
         s3.copy_object(
@@ -245,18 +301,6 @@ def lambda_handler(event, context):
     not_copied = sorted(set(to_copy) - cleared_keys)
     if not_copied:
         raise RuntimeError(f"keys missing from cleared after copy: {not_copied[:5]}")
-    summary = {
-        "jobId": job_id,
-        "jobLogEvents": n_events,
-        "raw": len(raw_keys),
-        "analyzedComplete": analyzed,
-        "flaggedByResults": len(flagged_results),
-        "findings": n_findings,
-        "flaggedByFindings": len(flagged_findings),
-        "flagged": len(flagged),
-        "copied": len(to_copy),
-        "clearedTotal": len(cleared_keys),
-        "flaggedInCleared": 0,
-    }
+    summary.update(decision="COPIED", copied=len(to_copy), clearedTotal=len(cleared_keys), flaggedInCleared=0)
     log.info("DONE %s", json.dumps(summary))
     return summary
