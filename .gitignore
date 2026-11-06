@@ -1,0 +1,10 @@
+# Terraform variable files and state
+*.tfvars
+*.tfvars.json
+*.tfstate
+*.tfstate.*
+.terraform/
+
+# Terminal recordings and raw captures
+*.cast
+captures/raw/
