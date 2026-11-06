@@ -135,7 +135,7 @@ resource "terraform_data" "macie_job" {
 
   input = {
     job_name     = local.macie_job_name
-    raw_bucket   = aws_s3_bucket.raw.id
+    raw_bucket   = local.raw_bucket
     account_id   = local.account_id
     region       = var.aws_region
     project      = var.project
@@ -180,7 +180,9 @@ resource "terraform_data" "macie_job" {
     aws_cloudwatch_log_group.macie_jobs,
     aws_lambda_permission.macie_logs,
     aws_cloudwatch_log_subscription_filter.job_completed,
+    aws_s3_bucket.raw,
     aws_s3_bucket_policy.raw,
+    aws_s3_bucket_server_side_encryption_configuration.raw,
     aws_ssm_parameter.macie_job_id,
   ]
 }
