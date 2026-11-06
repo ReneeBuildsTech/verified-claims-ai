@@ -33,6 +33,8 @@ import os
 import boto3
 from botocore.exceptions import ClientError
 
+import macie_counts
+
 log = logging.getLogger()
 log.setLevel(logging.INFO)
 
@@ -195,28 +197,66 @@ def _parse_result(rec, job_id):
     return key, code, managed, custom
 
 
+def _count(value, what):
+    """Strictly parse a Macie count (int or ASCII-digit string); Refused otherwise."""
+    try:
+        return macie_counts.parse_count(value, what)
+    except ValueError as e:
+        raise Refused(str(e)) from None
+
+
 def _has_managed_detections(sensitive):
+    """True if result.sensitiveData is a non-empty list (any entry flags the object).
+
+    Entries and their detections are shape-checked, and a detection `count`, if
+    present, must parse strictly. Counts do not un-flag a managed detection.
+    """
     if sensitive is None:
         return False
     if not isinstance(sensitive, list):
         raise Refused("result.sensitiveData is not a list")
+    for item in sensitive:
+        if not isinstance(item, dict):
+            raise Refused("result.sensitiveData entry is not an object")
+        detections = item.get("detections")
+        if detections is None:
+            continue
+        if not isinstance(detections, list):
+            raise Refused("result.sensitiveData[].detections is not a list")
+        for d in detections:
+            if not isinstance(d, dict):
+                raise Refused("result.sensitiveData[].detections entry is not an object")
+            if "count" in d:
+                _count(d["count"], "result.sensitiveData[].detections[].count")
     return bool(sensitive)
 
 
 def _has_custom_detections(cdi):
-    """True if result.customDataIdentifiers reports any detection. Absent/null is False."""
+    """True if result.customDataIdentifiers reports a detection. Absent/null is False.
+
+    Numbers are strings in discovery-result files and ints in GetFindings, so both
+    are parsed first and the zero rule applies to the parsed value: flagged if
+    totalCount > 0, or any detection has count > 0, or a detection entry carries no
+    count at all (unknown count: treated as a hit, fail-closed).
+    """
     if cdi is None:
         return False
     if not isinstance(cdi, dict):
         raise Refused("result.customDataIdentifiers is not an object")
     detections = cdi.get("detections")
-    total = cdi.get("totalCount")
     if detections is not None and not isinstance(detections, list):
         raise Refused("result.customDataIdentifiers.detections is not a list")
-    if total is not None and (isinstance(total, bool) or not isinstance(total, int) or total < 0):
-        raise Refused("result.customDataIdentifiers.totalCount is not a non-negative integer")
-    # Either signal flags the object: a nonzero total with an empty list is still a hit.
-    return bool(detections) or bool(total)
+    hit = False
+    if "totalCount" in cdi:
+        hit = _count(cdi["totalCount"], "result.customDataIdentifiers.totalCount") > 0
+    for d in detections or []:
+        if not isinstance(d, dict):
+            raise Refused("result.customDataIdentifiers.detections entry is not an object")
+        if "count" not in d:
+            hit = True
+        elif _count(d["count"], "result.customDataIdentifiers.detections[].count") > 0:
+            hit = True
+    return hit
 
 
 def _analyze_results(job_id, raw_keys):

@@ -2,9 +2,11 @@
 
     python -m unittest -v test_handler        (needs boto3 importable)
 
-These exercise the guard logic against *assumed* Macie record shapes. They do
-not prove the real result/finding schema; that is validated against real output
-before copy_enabled is turned on.
+These exercise the guard logic against Macie record shapes. Most fixtures use
+integer counts (the GetFindings shape). RealTypeTests use the shape observed in real
+discovery-result files from job cda1fcb4...: counts and totalCount are digit STRINGS,
+and customDataIdentifiers is absent when no custom identifier detected anything.
+Fixtures are structure-only: synthetic labels, no data values.
 """
 import base64
 import gzip
@@ -26,6 +28,7 @@ os.environ.update(
 )
 import handler as h  # noqa: E402
 
+MAIN_RESULT_KEY = "discovery-results/AWSLogs/1/Macie/us-east-1/J/2026-01-01/1.jsonl.gz"
 RAW = [f"k{i}" for i in range(10)]
 FLAG = {"k1", "k4"}
 JOB = "J"
@@ -36,7 +39,7 @@ CDI_HIT = {"detections": [{"arn": "arn:x", "name": "routing", "count": 2}], "tot
 CDI_EMPTY = {"detections": [], "totalCount": 0}
 
 
-def rec(key, code="COMPLETE", job=JOB, drop=None, cdi="unset", managed=None):
+def rec(key, code="COMPLETE", job=JOB, drop=None, cdi="unset", managed=None, sd="unset"):
     """cdi: "unset" omits customDataIdentifiers (as real records do when none ran).
     managed: True/False overrides the FLAG-based sensitiveData content."""
     r = {
@@ -50,6 +53,8 @@ def rec(key, code="COMPLETE", job=JOB, drop=None, cdi="unset", managed=None):
         r["classificationDetails"]["result"]["customDataIdentifiers"] = cdi
     if managed is not None:
         r["classificationDetails"]["result"]["sensitiveData"] = [{"category": "X"}] if managed else []
+    if sd != "unset":
+        r["classificationDetails"]["result"]["sensitiveData"] = sd
     if drop == "status":
         del r["classificationDetails"]["result"]["status"]
     if drop == "key":
@@ -73,7 +78,7 @@ class Env:
     """Builds mocked clients; `cleared` collects copied keys."""
 
     def __init__(self, param=JOB, job_status="COMPLETE", log_types=OK_LOG, records=None,
-                 finding_ids=("k1", "k4"), findings=None):
+                 finding_ids=("k1", "k4"), findings=None, extra_result_files=None):
         records = [rec(k) for k in RAW] if records is None else records
         findings = [finding(k) for k in finding_ids] if findings is None else findings
         self.cleared = set()
@@ -90,12 +95,18 @@ class Env:
                 return [{"Contents": [{"Key": k} for k in RAW[:5]]}, {"Contents": [{"Key": k} for k in RAW[5:]]}]
             if b == "clr":
                 return [{"Contents": [{"Key": k} for k in sorted(self.cleared)]}] if self.cleared else [{}]
-            return [{"Contents": [{"Key": f"discovery-results/AWSLogs/1/Macie/us-east-1/{JOB}/2026-01-01/1.jsonl.gz"}]}]
+            keys = [MAIN_RESULT_KEY] + list(bodies_extra)
+            return [{"Contents": [{"Key": k} for k in keys]}]
 
         h.s3.get_paginator.side_effect = lambda op: Pager(s3_pages)
         h.macie.get_paginator.side_effect = lambda op: Pager([{"findingIds": [f"f{i}" for i in range(len(findings))]}])
-        body = gzip.compress("\n".join(json.dumps(r) for r in records).encode())
-        h.s3.get_object.return_value = {"Body": mock.Mock(read=lambda: body)}
+        def pack(recs):
+            return gzip.compress("\n".join(json.dumps(r) for r in recs).encode())
+
+        bodies = {MAIN_RESULT_KEY: pack(records)}
+        bodies_extra = {k: pack(v) for k, v in (extra_result_files or {}).items()}
+        bodies.update(bodies_extra)
+        h.s3.get_object.side_effect = lambda **kw: {"Body": mock.Mock(read=lambda b=bodies[kw["Key"]]: b)}
         h.macie.get_findings.return_value = {"findings": findings}
         h.s3.copy_object.side_effect = lambda **kw: self.cleared.add(kw["Key"])
 
@@ -294,7 +305,7 @@ class CustomIdentifierTests(Base):
             "string": "oops",
             "list": [CDI_HIT],
             "detections_not_list": {"detections": {"name": "x"}, "totalCount": 1},
-            "total_string": {"detections": [], "totalCount": "3"},
+            "total_text": {"detections": [], "totalCount": "three"},
             "total_bool": {"detections": [], "totalCount": True},
             "total_negative": {"detections": [], "totalCount": -1},
             "total_float": {"detections": [], "totalCount": 1.0},
@@ -308,6 +319,138 @@ class CustomIdentifierTests(Base):
         recs = self.recs(k7=dict(managed=None))
         recs[7]["classificationDetails"]["result"]["sensitiveData"] = {"category": "X"}
         self.assertRefused(Env(records=recs), contains="sensitiveData is not a list")
+
+
+# Real shape: numbers are digit strings; no values, just structure.
+def real_managed(*types):
+    return [{"category": "FINANCIAL_INFORMATION",
+             "detections": [{"type": t, "count": "12"} for t in types], "totalCount": "12"}]
+
+
+def real_cdi(total="3", counts=("3",)):
+    return {"totalCount": total,
+            "detections": [{"arn": "arn:x", "name": "n", "count": c} for c in counts]}
+
+
+class RealTypeTests(Base):
+    """Fixtures with the types seen in real discovery-result files (digit strings)."""
+
+    def recs(self, **overrides):
+        return [rec(k, **overrides.get(k, {})) for k in RAW]
+
+    def run_ok(self, records, finding_ids):
+        env = Env(records=records, finding_ids=finding_ids)
+        return env, h.lambda_handler({"jobId": JOB}, None)
+
+    def test_fixtures_have_no_data_values(self):
+        # Guard on the fixtures themselves: only structure and synthetic labels.
+        blob = json.dumps([real_managed("CREDIT_CARD_NUMBER"), real_cdi(), rec("k0")])
+        self.assertNotRegex(blob, r"\d{6,}")
+
+    def test_custom_only_digit_strings_flag(self):
+        recs = self.recs(k7=dict(sd=[], cdi=real_cdi("145", ("145",))))
+        env, out = self.run_ok(recs, ("k1", "k4", "k7"))
+        self.assertNotIn("k7", env.cleared)
+        self.assertEqual((out["flagged"], out["flaggedByCustomIdentifier"], out["copied"]), (3, 1, 7))
+
+    def test_managed_only_digit_strings_flag(self):
+        recs = self.recs(k1=dict(sd=real_managed("CREDIT_CARD_NUMBER")),
+                         k4=dict(sd=real_managed("BANK_ACCOUNT_NUMBER", "USA_MEDICARE_BENEFICIARY_IDENTIFIER")))
+        env, out = self.run_ok(recs, ("k1", "k4"))
+        self.assertEqual((out["flagged"], out["flaggedByCustomIdentifier"]), (2, 0))
+        self.assertEqual(env.cleared, set(RAW) - FLAG)
+
+    def test_both_digit_strings_flag_once(self):
+        recs = self.recs(k1=dict(sd=real_managed("CREDIT_CARD_NUMBER"), cdi=real_cdi()))
+        env, out = self.run_ok(recs, ("k1", "k4"))
+        self.assertEqual((out["flagged"], out["flaggedByCustomIdentifier"]), (2, 1))
+
+    def test_clean_digit_string_records_copy(self):
+        recs = self.recs(k8=dict(sd=[], cdi=real_cdi("0", ("0",))), k9=dict(sd=[]))
+        env, out = self.run_ok(recs, ("k1", "k4"))
+        self.assertIn("k8", env.cleared)
+        self.assertIn("k9", env.cleared)
+        self.assertEqual(out["flaggedByCustomIdentifier"], 0)
+
+    def test_zero_rule_is_identical_for_string_and_int(self):
+        for total, counts in (("0", ("0",)), (0, (0,)), ("0", (0,)), (0, ("0", "00"))):
+            with self.subTest(total=total, counts=counts):
+                self.assertFalse(h._has_custom_detections(real_cdi(total, counts)))
+        for total, counts in (("1", ("0",)), (1, (0,)), ("0", ("2",)), (0, (2,))):
+            with self.subTest(total=total, counts=counts):
+                self.assertTrue(h._has_custom_detections(real_cdi(total, counts)))
+
+    def test_detection_without_count_is_a_hit(self):
+        self.assertTrue(h._has_custom_detections({"detections": [{"name": "n"}]}))
+
+    BAD = {"empty": "", "negative": "-1", "leading space": " 5", "decimal": "5.0",
+           "unicode digit": "\u0663", "true": True, "null": None, "list": ["5"]}
+
+    def test_bad_total_count_is_refused(self):
+        for name, bad in self.BAD.items():
+            with self.subTest(case=name):
+                env = Env(records=self.recs(k7=dict(cdi={"detections": [], "totalCount": bad})))
+                self.assertRefused(env, contains="totalCount")
+
+    def test_bad_custom_detection_count_is_refused(self):
+        for name, bad in self.BAD.items():
+            with self.subTest(case=name):
+                cdi = {"totalCount": "1", "detections": [{"name": "n", "count": bad}]}
+                env = Env(records=self.recs(k7=dict(cdi=cdi)))
+                self.assertRefused(env, contains="detections[].count")
+
+    def test_bad_managed_detection_count_is_refused(self):
+        for name, bad in self.BAD.items():
+            with self.subTest(case=name):
+                sd = [{"category": "X", "detections": [{"type": "T", "count": bad}]}]
+                env = Env(records=self.recs(k7=dict(sd=sd)))
+                self.assertRefused(env, contains="count")
+
+    def test_odd_entry_shapes_are_refused(self):
+        for label, sd, cdi in (
+            ("managed entry not object", ["x"], "unset"),
+            ("managed detections not list", [{"detections": {}}], "unset"),
+            ("managed detection not object", [{"detections": ["x"]}], "unset"),
+            ("custom detection not object", [], {"detections": ["x"], "totalCount": "1"}),
+        ):
+            with self.subTest(case=label):
+                env = Env(records=self.recs(k7=dict(sd=sd, cdi=cdi)))
+                self.assertRefused(env)
+
+
+class MixedJobPrefixTests(Base):
+    """Both jobs' result files share discovery-results/; the handler must use only this job's.
+
+    Selection is by the /<jobId>/ path segment of the S3 key (not just the prefix),
+    and every record's classificationDetails.jobId is re-checked against the job.
+    """
+    OTHER_KEY = "discovery-results/AWSLogs/1/Macie/us-east-1/OTHERJOB/2026-01-01/9.jsonl.gz"
+
+    def other_job_records(self):
+        return [rec(k, job="OTHERJOB", managed=False, cdi=real_cdi()) for k in RAW]
+
+    def test_other_jobs_file_under_the_same_prefix_is_ignored(self):
+        h.COPY_ENABLED = False
+        env = Env(extra_result_files={self.OTHER_KEY: self.other_job_records()})
+        out = h.lambda_handler({"jobId": JOB}, None)
+        self.assertEqual((out["raw"], out["analyzedComplete"], out["flagged"], out["wouldCopy"]), (10, 10, 2, 8))
+        fetched = {c.kwargs["Key"] for c in h.s3.get_object.call_args_list}
+        self.assertNotIn(self.OTHER_KEY, fetched)
+
+    def test_record_for_another_job_inside_this_jobs_path_is_refused(self):
+        recs = [rec(k, job="OTHERJOB" if k == "k3" else JOB) for k in RAW]
+        env = Env(records=recs)
+        with self.assertRaises(h.Refused) as cm:
+            h.lambda_handler({"jobId": JOB}, None)
+        self.assertIn("found under job", str(cm.exception))
+        self.assertEqual(env.cleared, set())
+
+    def test_job_id_must_be_a_whole_path_segment(self):
+        near = "discovery-results/AWSLogs/1/Macie/us-east-1/JJ/2026-01-01/9.jsonl.gz"  # contains "J" but not "/J/"
+        h.COPY_ENABLED = False
+        env = Env(extra_result_files={near: self.other_job_records()})
+        out = h.lambda_handler({"jobId": JOB}, None)
+        self.assertEqual((out["raw"], out["analyzedComplete"]), (10, 10))
 
 
 if __name__ == "__main__":

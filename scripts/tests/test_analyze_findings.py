@@ -81,6 +81,65 @@ class CustomDetectionNames(unittest.TestCase):
         self.assertEqual(af.all_detection_names(result), {COMMERCIAL})
 
 
+def cdi(total, *counts, name=ROUTING):
+    return {"customDataIdentifiers": {"totalCount": total,
+                                      "detections": [{"arn": "arn:1", "name": name, "count": c} for c in counts]}}
+
+
+class RealTypes(unittest.TestCase):
+    """Discovery-result files carry counts as digit strings; GetFindings as ints."""
+
+    def test_string_and_int_counts_give_identical_names(self):
+        for total, count in (("3", "3"), (3, 3), ("3", 3), (3, "3")):
+            with self.subTest(total=total, count=count):
+                self.assertEqual(af.custom_detection_names(cdi(total, count)), {ROUTING})
+
+    def test_zero_rule_applies_after_parsing(self):
+        for total, count in (("0", "0"), (0, 0), ("0", 0), (0, "0"), ("0", "000")):
+            with self.subTest(total=total, count=count):
+                self.assertEqual(af.custom_detection_names(cdi(total, count)), set())
+
+    def test_mixed_zero_and_nonzero_detections(self):
+        result = cdi("1", "0")
+        result["customDataIdentifiers"]["detections"].append({"name": COMMERCIAL, "count": "1"})
+        self.assertEqual(af.custom_detection_names(result), {COMMERCIAL})
+
+    def test_entry_without_count_is_still_counted(self):
+        result = {"customDataIdentifiers": {"detections": [{"name": ROUTING}]}}
+        self.assertEqual(af.custom_detection_names(result), {ROUTING})
+
+    BAD = {"empty": "", "negative": "-1", "leading space": " 5", "decimal": "5.0",
+           "unicode digit": "\u0663", "true": True, "null": None, "list": ["5"]}
+
+    def test_bad_custom_counts_raise(self):
+        for name, bad in self.BAD.items():
+            with self.subTest(case=name, field="count"):
+                with self.assertRaises(ValueError):
+                    af.custom_detection_names(cdi("1", bad))
+            with self.subTest(case=name, field="totalCount"):
+                with self.assertRaises(ValueError):
+                    af.custom_detection_names(cdi(bad, "1"))
+
+    def test_bad_managed_count_raises_and_good_string_passes(self):
+        good = {"sensitiveData": [{"detections": [{"type": "CREDIT_CARD_NUMBER", "count": "163"}]}]}
+        self.assertEqual(af.detection_types(good), {"CREDIT_CARD_NUMBER"})
+        for name, bad in self.BAD.items():
+            with self.subTest(case=name):
+                result = {"sensitiveData": [{"detections": [{"type": "T", "count": bad}]}]}
+                with self.assertRaises(ValueError):
+                    af.detection_types(result)
+
+    def test_names_for_adds_the_object_key_but_not_the_value(self):
+        with self.assertRaises(ValueError) as cm:
+            af.names_for("CLM-1.json", cdi("1", "77x"))
+        self.assertIn("CLM-1.json", str(cm.exception))
+        self.assertNotIn("77x", str(cm.exception))
+
+    def test_same_parser_as_the_lambda(self):
+        # One implementation for both: the analyzer loads the Lambda's module file.
+        self.assertTrue(af.macie_counts.__file__.endswith("stacks/ai/lambda/macie_counts.py"))
+
+
 class JsonlGz(unittest.TestCase):
     def test_skips_blank_lines(self):
         self.assertEqual(list(af.parse_jsonl_gz(gz('{"a":1}', "", '{"b":2}', ""))), [{"a": 1}, {"b": 2}])

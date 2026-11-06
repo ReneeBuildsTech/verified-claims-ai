@@ -23,11 +23,28 @@ Run (never from inside captures/raw/):
 import argparse
 import collections
 import gzip
+import importlib.util
 import json
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+
+
+def _load_macie_counts():
+    """Load the strict count parser shared with the Lambda (deployed in the same zip).
+
+    Loaded by path so it works under `python -I` (no implicit sys.path entries).
+    """
+    path = REPO / "stacks" / "ai" / "lambda" / "macie_counts.py"
+    spec = importlib.util.spec_from_file_location("macie_counts", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+macie_counts = _load_macie_counts()
+parse_count = macie_counts.parse_count
 DEFAULT_MANIFEST = REPO / "data" / "manifest.json"
 DEFAULT_RAW_DIR = REPO / "captures" / "raw"
 DEFAULT_REGION = "us-east-1"
@@ -110,11 +127,16 @@ def detection_types(result):
     """Detection type names in a classification result's sensitiveData.
 
     Counts types, not occurrences (occurrence samples are capped per finding).
-    Tolerates a missing or null sensitiveData and missing detections.
+    Tolerates a missing or null sensitiveData and missing detections. A detection
+    `count`, if present, must parse strictly (int or ASCII-digit string; discovery
+    result files use strings, GetFindings ints) or ValueError is raised; as before,
+    the count does not decide whether a managed detection counts.
     """
     found = set()
     for category in (result or {}).get("sensitiveData") or []:
         for detection in category.get("detections") or []:
+            if "count" in detection:
+                parse_count(detection["count"], "sensitiveData[].detections[].count")
             if detection.get("type"):
                 found.add(detection["type"])
     return found
@@ -128,12 +150,16 @@ def custom_detection_names(result):
     .detections[].name, shared by findings and discovery results. The whole block is
     absent when no custom identifier detected anything. An entry with no name is
     counted under its arn, or "custom:<unnamed>", so it is never silently dropped.
-    A detection with count 0 is not a detection.
+    A detection whose PARSED count is 0 is not a detection, so "0" and 0 behave the
+    same (result files carry digit strings, GetFindings ints). A count that does not
+    parse raises ValueError; an entry with no count at all is counted (fail-closed).
     """
     block = (result or {}).get("customDataIdentifiers") or {}
+    if "totalCount" in block:
+        parse_count(block["totalCount"], "customDataIdentifiers.totalCount")
     names = set()
     for detection in block.get("detections") or []:
-        if detection.get("count") == 0:
+        if "count" in detection and parse_count(detection["count"], "customDataIdentifiers.detections[].count") == 0:
             continue
         names.add(detection.get("name") or detection.get("arn") or "custom:<unnamed>")
     return names
@@ -142,6 +168,14 @@ def custom_detection_names(result):
 def all_detection_names(result):
     """Managed detection types and custom identifier names, as one set of names."""
     return detection_types(result) | custom_detection_names(result)
+
+
+def names_for(key, result):
+    """all_detection_names with the object key added to any parse error (never the value)."""
+    try:
+        return all_detection_names(result)
+    except ValueError as exc:
+        raise ValueError(f"{key}: {exc}") from None
 
 
 def parse_jsonl_gz(data):
@@ -244,7 +278,7 @@ def fetch_findings(macie, job_id):
                 "key": f["resourcesAffected"]["s3Object"]["key"],
                 "bucket": f["resourcesAffected"]["s3Bucket"]["name"],
                 "status": (result.get("status") or {}).get("code"),
-                "types": all_detection_names(result),
+                "types": names_for(f["resourcesAffected"]["s3Object"]["key"], result),
                 "custom": custom_detection_names(result),
             })
     return len(ids), reduced
@@ -418,7 +452,8 @@ def step5(s3, bucket, job_id, raw_dir, findings_flagged, findings_types, downloa
 
     rec_types = object_types(
         (dig(r, "resourcesAffected.s3Object.key")[1],
-         all_detection_names(dig(r, "classificationDetails.result")[1])) for r in records)
+         names_for(dig(r, "resourcesAffected.s3Object.key")[1], dig(r, "classificationDetails.result")[1]))
+        for r in records)
     rec_flagged = flagged_keys(rec_types)
     print("objects per detection type from records (managed + custom): "
           + (", ".join(f"{t}: {n}" for t, n in sorted(

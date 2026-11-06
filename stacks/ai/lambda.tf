@@ -2,10 +2,21 @@
 # Macie job-event log group (EventBridge carries findings, not job completion).
 # Guards live in lambda/handler.py; this file defines the function, trigger and role.
 
+# handler.py imports macie_counts.py (the strict numeric parser shared with
+# scripts/analyze_findings.py), so both files go in the zip.
 data "archive_file" "lambda" {
   type        = "zip"
-  source_file = "${path.module}/lambda/handler.py"
   output_path = "${path.module}/.terraform/raw-to-cleared.zip"
+
+  source {
+    content  = file("${path.module}/lambda/handler.py")
+    filename = "handler.py"
+  }
+
+  source {
+    content  = file("${path.module}/lambda/macie_counts.py")
+    filename = "macie_counts.py"
+  }
 }
 
 resource "aws_cloudwatch_log_group" "lambda" {
