@@ -6,9 +6,9 @@
 ## Context
 
 Answers are generated with `Converse` through a US inference profile, called as the kb-query role. The first default
-was `us.anthropic.claude-haiku-5-5`. Haiku 5.5 is blocked at the account level: `Converse` returned AccessDenied
-("not available for this account") both before and after the model agreement showed AVAILABLE. A support case is open
-and is an owner action (`docs/evidence/phase1-kb-guardrail.md`, Model access; commit `a47b9cc`).
+was `us.anthropic.claude-haiku-5-5`. Haiku 5.5 is blocked at the account level: `Converse` returned AccessDenied ("not
+available for this account") both before and after the model agreement showed AVAILABLE. A support case with AWS is
+open (`docs/evidence/phase1-kb-guardrail.md`, Model access; commit `a47b9cc`).
 
 ## Decision
 

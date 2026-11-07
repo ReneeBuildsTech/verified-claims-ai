@@ -40,5 +40,8 @@ model; neither can read the buckets; the service role cannot see the raw bucket.
 - The logging role's trust covers any Bedrock resource in the account and Region, not one resource.
 - The 11 proofs cover 11 specific actions, not every action the roles lack.
 - Who can assume kb-query and kb-ingest is set in local-only variable files that are not committed, so this record
-  does not state it.
+  does not name who.
+- In this deployment the same IAM user is trusted to assume both human roles (set in uncommitted variable files), so
+  the separation limits what a session can do, not who can do it. The proofs ran as assumed-role sessions of each
+  role.
 - The kb-query `ApplyGuardrail` allow has no version condition (ADR 0001).

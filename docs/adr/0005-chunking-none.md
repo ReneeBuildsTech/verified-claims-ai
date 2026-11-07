@@ -7,7 +7,9 @@
 
 The cleared bucket holds 200 JSON objects, one per claim, with four fields: claim number, policy number, loss date and
 adjuster note (`data/generate.py`). `stacks/ai/kb.tf` records each object as "a few hundred bytes
-(~60 tokens)", far under the embedding model's input limit.
+(~60 tokens)", far under the embedding model's input limit. The 200 clean generated files measure 226 to 288 bytes,
+mean 257. This was measured on 2026-11-07 on the gitignored generated files; the measurement is not reproduced in the
+repo.
 
 ## Decision
 
