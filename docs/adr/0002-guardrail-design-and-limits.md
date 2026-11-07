@@ -34,14 +34,16 @@ Measured results (`docs/evidence/phase1-kb-guardrail.md`):
 | Bank-account-style, 10, 13, 17 digits | missed (3 of 3) | blocked |
 | Routing-style, 9 digits | missed | blocked |
 
-- Version 2: 9 of 9 blocked cases intervened; 4 of 4 negative controls were not blocked.
+- Version 2: 9 of 9 blocked cases intervened. Separately, 4 of 4 negative-control questions were not blocked and no
+  filter fired on them (one claim number, one policy number, an adjuster-note question, a multi-claim answer).
 - Separator and encoding variants on version 2: 5 of 10 blocked, 5 evade. Blocked: card grouped 4-4-4-4 with spaces or
   hyphens, and a 13-digit account grouped with spaces or hyphens or split 5+8 (the card entity fires because 13 digits is
   card-length; other lengths were not tested). Evade: routing grouped 3-3-3 with spaces or hyphens, routing 4+5 with a
   hyphen, full-width digits, zero-width spaces between digits.
 - Digit-run false positives: 0, across 800 fields and 200 whole-object texts of cleared objects, 20 Retrieve queries,
-  5 benign or control questions, 1,200 non-planted fields of sensitive objects and 5 real model answers. It matches all
-  614 planted card, bank account, routing and commercial member ID values.
+  the benign CLI question plus those 4 negative controls (5 questions in all), 1,200 non-planted fields of
+  sensitive objects and 5 real model answers. It matches all 614 planted card, bank account, routing and commercial
+  member ID values.
 
 ## Consequences
 
@@ -68,5 +70,3 @@ Measured results (`docs/evidence/phase1-kb-guardrail.md`):
 1. **Built-in entities only (version 1).** Replaced: it missed the bare account-style and routing-style values above.
 2. **STANDARD tier.** Not chosen, for the reasons in the Terraform comment above.
 3. **Topic 1 on input only.** Not available with provider 6.72.0.
-
-No other alternatives are recorded in the repo.
