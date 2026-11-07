@@ -14,7 +14,7 @@ replaces whatever is there (`scripts/check_bedrock_logging.sh`). The project wan
 - Logging is behind `enable_invocation_logging`, default `false` (`stacks/ai/variables.tf`). When true, Terraform creates
   a log group, a delivery role and the logging configuration.
 - Retention is 14 days (`invocation_log_retention_days`, default 14). Text delivery is on; image, embedding and video
-  delivery are off (`stacks/ai/bedrock_logging.tf`).
+  delivery are off (`stacks/ai/bedrock_logging.tf`). See the Known limits bullet on embedding calls.
 - **Guard script.** `check_bedrock_logging.sh` runs before the configuration is created. It reads the Region's current
   configuration and exits 1 if one exists, so Terraform never replaces a configuration it did not create. It prints a
   verdict only, no configuration contents. It runs when its resource is created, and that resource is replaced only if
@@ -25,7 +25,7 @@ replaces whatever is there (`scripts/check_bedrock_logging.sh`). The project wan
 **Benefits:** the log shows operation, caller, stop reason and token counts for each `Converse` call, which
 `scripts/capture/phase1_capture.py` reads; the guard prevents an overwrite; the setting is off unless chosen.
 
-**Costs:** the log stores prompt and response text for 14 days.
+**Costs:** the log stores prompt and response text, and the input text of embedding calls, for 14 days.
 
 **Known limits** (`docs/evidence/phase1-kb-guardrail.md`, findings 4 to 6)
 - Invocation logs hold the original, unmasked prompt and response text whatever the guardrail did. That includes
@@ -36,14 +36,10 @@ replaces whatever is there (`scripts/check_bedrock_logging.sh`). The project wan
 - The setting is account-wide per Region. It also recorded calls from a principal outside this project's roles to a
   different model, which are not part of this project, so its scope is wider than this stack.
 - The guard cannot see a configuration created outside Terraform after the guard has run.
-- Embedding-model calls are logged, and the entry holds the input text. A check on 2026-11-07 (not recorded in the
-  evidence file) read one `InvokeModel` entry made by the kb-service role: `input.inputBodyJson.inputText` is a
-  string, next to `dimensions`, `embeddingTypes` and an input token count. No embedding vector is present: `output`
-  holds only a content type. This is one entry; the others were not checked. The setting
-  `embedding_data_delivery_enabled = false` keeps the vectors out of the log; it does not keep the calls out, and it
-  does not keep the input text out. The repo does not say which setting governs the input text. The result fits text
-  delivery being on (the input is text) and embedding delivery being off (the output is a vector), but no setting was
-  changed to test that.
+- Embedding calls: a check on 2026-11-07 (not recorded in the evidence file) read one `InvokeModel` entry made by the
+  kb-service role. It had input text (`input.inputBodyJson.inputText`, a string) and no embedding vector; `output`
+  held only a content type. The repo does not say which setting governs the input text. This is one entry; the others
+  were not checked, and no setting was changed.
 
 ## Alternatives considered
 
