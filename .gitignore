@@ -8,6 +8,7 @@
 # Terminal recordings and raw captures
 *.cast
 captures/raw/
+captures/redacted/
 
 # Generated synthetic data and its manifest are never committed
 data/out/
