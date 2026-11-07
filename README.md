@@ -50,31 +50,54 @@ held only those. Job 2 adds two custom identifiers. Details and per-type tables:
 ## Opt-in switches
 
 All four are variables in `stacks/ai/variables.tf`. The backend bucket name is supplied at init time (see
-`stacks/ai/backend.tf`); the principal variables the stack requires are set in local-only variable files, which are
-gitignored.
+`stacks/ai/backend.tf`); `STATE_BUCKET` below is the state bucket created by `stacks/foundation`. The principal
+variables the stack requires are set in local-only variable files.
+
+Terraform does not remember `-var` values between applies. Every apply must carry all non-default values, or the
+omitted switches go back to their defaults. Two of those changes act on live resources: returning `run_macie_job` to
+false cancels a still-active Macie job, and returning `enable_invocation_logging` to false removes the log group, the
+delivery role and the logging configuration.
+
+For switches that should stay on, keep them in a gitignored variable file. `.gitignore` ignores `*.tfvars` and
+`*.tfvars.json`, so a file such as `stacks/ai/switches.tfvars` is not committed. Example lines, using all four
+variables:
+
+```
+run_macie_job             = true
+copy_enabled              = false
+enable_invocation_logging = true
+bedrock_model_id          = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+```
 
 ```
 terraform -chdir=stacks/ai init -backend-config="bucket=$STATE_BUCKET"
-terraform -chdir=stacks/ai apply -var="run_macie_job=true"
-terraform -chdir=stacks/ai apply -var="copy_enabled=true"
-terraform -chdir=stacks/ai apply -var="enable_invocation_logging=true"
-terraform -chdir=stacks/ai apply -var="bedrock_model_id=$PROFILE_ID"
+terraform -chdir=stacks/ai apply -var-file=switches.tfvars
 ```
 
-`STATE_BUCKET` is the state bucket created by `stacks/foundation`; `PROFILE_ID` is a US inference profile ID.
+A one-off change on top of the file uses `-var`:
+
+```
+terraform -chdir=stacks/ai apply -var-file=switches.tfvars -var="copy_enabled=true"
+```
 
 | Variable | Default | Recorded cost or risk |
 |---|---|---|
-| `run_macie_job` | `false` | Starts one one-time Macie job over the raw bucket through `scripts/macie_job.sh` (100% sampling, selector ALL). Leave false until the raw bucket is populated. Setting it back to false cancels a still-active job. |
-| `copy_enabled` | `false` | False is a dry run: every guard runs and the counts are logged, but nothing is copied. Set true only after the result field paths are validated against real Macie output. A copy is exposed to the scan-to-copy gap (ADR 0003). |
+| `run_macie_job` | `false` | Starts one one-time Macie job over the raw bucket through `scripts/macie_job.sh` (100% sampling, selector ALL). Leave false until the raw bucket is populated. |
+| `copy_enabled` | `false` | False is a dry run: every guard runs and the counts are logged, but nothing is copied. True lets the Lambda copy unflagged objects once every guard passes. The result field paths were validated against real Macie output (job 2 dry run, then a real copy run of 200 objects with 0 flagged objects in the cleared bucket; ADR 0003 and the Macie evidence). A copy is still exposed to the scan-to-copy gap (ADR 0003). The variable alone copies nothing: the Lambda copies when a job-completed event or a manual invocation with a job ID reaches it. The repo does not record which value was left in place after the real copy run. |
 | `enable_invocation_logging` | `false` | Creates a log group (14-day retention), a delivery role and the account-wide Bedrock logging configuration for the Region. `scripts/check_bedrock_logging.sh` fails the apply if a configuration already exists. The log holds unmasked text (ADR 0007). |
 | `bedrock_model_id` | Haiku 4.5 US inference profile | The `kb-query` policy follows the profile. The CLI default is a separate constant (`DEFAULT_MODEL_ID` in `app/kb_query.py`), so change both, or pass `--model-id` or `MODEL_ID` per run. Haiku 5.5 is blocked at the account level (ADR 0006). |
 
 The repo records no dollar figure for any of these.
 
 To ask a question, the CLI reads `KB_ID`, `GUARDRAIL_ID`, `GUARDRAIL_VERSION` (numeric only; DRAFT is refused) and
-`KB_QUERY_ROLE_ARN`, or the matching `--kb-id`, `--guardrail-id`, `--guardrail-version` and `--role-arn` flags. It exits
-0 when it answers, 1 on error and 3 when the guardrail intervenes.
+`KB_QUERY_ROLE_ARN`, or the matching `--kb-id`, `--guardrail-id`, `--guardrail-version` and `--role-arn` flags.
+`KB_QUERY_ROLE_ARN` is the ARN of the project's kb-query IAM role, named `verified-claims-ai-kb-query` (the project
+name plus `-kb-query`, from `stacks/ai/kb_iam.tf`). The CLI exits 0 when it answers, 1 on error and 3 when the
+guardrail intervenes.
+
+The CLI needs boto3 and nothing else outside the standard library. The repo has no requirements file for `app/`; the
+only one is `data/requirements.txt`, for the data generator. Under `python -I`, boto3 must be installed in the
+interpreter's own environment, for example a virtualenv.
 
 ```
 python -I -B app/kb_query.py "What does the adjuster note say on one claim?"
@@ -85,11 +108,11 @@ python -I -B app/kb_query.py "What does the adjuster note say on one claim?"
 None of these call AWS. Run them from the repo root:
 
 ```
-python -I -B app/tests/test_kb_query.py                    # 20 tests
-python -I -B scripts/tests/test_guardrail_patterns.py      # 9 tests; the sweep needs data/generate.py output
-python -I -B scripts/tests/test_analyze_findings.py        # 24 tests
-python -I -B scripts/tests/test_prove_custom_identifiers.py  # 4 tests
-python -I -B scripts/tests/test_phase1_capture.py          # 49 tests; 2 skip without boto3
+python -I -B app/tests/test_kb_query.py
+python -I -B scripts/tests/test_guardrail_patterns.py      # the data sweep needs data/generate.py output
+python -I -B scripts/tests/test_analyze_findings.py
+python -I -B scripts/tests/test_prove_custom_identifiers.py
+python -I -B scripts/tests/test_phase1_capture.py          # the guard test skips without boto3
 bash scripts/tests/test_macie_job.sh                       # needs python3 with jmespath
 cd stacks/ai/lambda && python -B -m unittest test_macie_counts test_handler   # test_handler needs boto3
 ```

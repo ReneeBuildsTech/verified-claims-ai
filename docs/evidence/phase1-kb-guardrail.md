@@ -38,7 +38,7 @@ metadata and 35 keys per vector.
 ## Model access
 
 - Haiku 5.5 is blocked at the account level: Converse returned AccessDenied ("not available for this account")
-  both before and after the model agreement showed AVAILABLE. A support case is open (owner action). It is not
+  both before and after the model agreement showed AVAILABLE. A support case with AWS is open. It is not
   used.
 - Haiku 4.5 profile: ACTIVE, system-defined, three Regions. A tiny Converse call returned 14 input tokens and
   4 output tokens.
