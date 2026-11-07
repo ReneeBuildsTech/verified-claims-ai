@@ -56,7 +56,7 @@ variable "kb_phase" {
 variable "bedrock_model_id" {
   description = "Generation model: a US inference profile ID. The IAM policies allow the profile and the foundation-model ARNs it routes to, read from the live profile."
   type        = string
-  default     = "us.anthropic.claude-haiku-5-5"
+  default     = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 }
 
 variable "embedding_model_id" {
