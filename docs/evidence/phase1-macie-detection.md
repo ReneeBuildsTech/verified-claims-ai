@@ -83,3 +83,5 @@ Proofs from live bucket listings and the Macie findings API (re-measured when th
 | Raw objects modified after the pre-copy newest timestamp | 0 |
 
 Both buckets use SSE-S3 default encryption with all four public-access-block settings enabled.
+
+As of 2026-11-07, `copy_enabled` is false in the applied configuration and a plain `terraform plan` reports no changes.

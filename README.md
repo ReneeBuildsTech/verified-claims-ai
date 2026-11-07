@@ -58,15 +58,15 @@ omitted switches go back to their defaults. Two of those changes act on live res
 false cancels a still-active Macie job, and returning `enable_invocation_logging` to false removes the log group, the
 delivery role and the logging configuration.
 
-For switches that should stay on, keep them in a gitignored variable file. `.gitignore` ignores `*.tfvars` and
-`*.tfvars.json`, so a file such as `stacks/ai/switches.tfvars` is not committed. Example lines, using all four
-variables:
+Keep the switches in a gitignored variable file, and change one line at a time. `.gitignore` ignores `*.tfvars` and
+`*.tfvars.json`, so a file such as `stacks/ai/switches.tfvars` is not committed. Example, with every switch at its
+default:
 
 ```
-run_macie_job             = true
-copy_enabled              = false
-enable_invocation_logging = true
-bedrock_model_id          = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+run_macie_job             = false  # true starts the one-time Macie job
+copy_enabled              = false  # true lets the Lambda copy unflagged objects
+enable_invocation_logging = false  # true writes the account-wide Bedrock logging setting
+bedrock_model_id          = "us.anthropic.claude-haiku-4-5-20251001-v1:0"  # the default profile
 ```
 
 ```
@@ -83,7 +83,7 @@ terraform -chdir=stacks/ai apply -var-file=switches.tfvars -var="copy_enabled=tr
 | Variable | Default | Recorded cost or risk |
 |---|---|---|
 | `run_macie_job` | `false` | Starts one one-time Macie job over the raw bucket through `scripts/macie_job.sh` (100% sampling, selector ALL). Leave false until the raw bucket is populated. |
-| `copy_enabled` | `false` | False is a dry run: every guard runs and the counts are logged, but nothing is copied. True lets the Lambda copy unflagged objects once every guard passes. The result field paths were validated against real Macie output (job 2 dry run, then a real copy run of 200 objects with 0 flagged objects in the cleared bucket; ADR 0003 and the Macie evidence). A copy is still exposed to the scan-to-copy gap (ADR 0003). The variable alone copies nothing: the Lambda copies when a job-completed event or a manual invocation with a job ID reaches it. The repo does not record which value was left in place after the real copy run. |
+| `copy_enabled` | `false` | False is a dry run: every guard runs and the counts are logged, but nothing is copied. True lets the Lambda copy unflagged objects once every guard passes. The result field paths were validated against real Macie output (job 2 dry run, then a real copy run of 200 objects with 0 flagged objects in the cleared bucket; ADR 0003 and the Macie evidence). A copy is still exposed to the scan-to-copy gap (ADR 0003). The variable alone copies nothing: the Lambda copies when a job-completed event or a manual invocation with a job ID reaches it. |
 | `enable_invocation_logging` | `false` | Creates a log group (14-day retention), a delivery role and the account-wide Bedrock logging configuration for the Region. `scripts/check_bedrock_logging.sh` fails the apply if a configuration already exists. The log holds unmasked text (ADR 0007). |
 | `bedrock_model_id` | Haiku 4.5 US inference profile | The `kb-query` policy follows the profile. The CLI default is a separate constant (`DEFAULT_MODEL_ID` in `app/kb_query.py`), so change both, or pass `--model-id` or `MODEL_ID` per run. Haiku 5.5 is blocked at the account level (ADR 0006). |
 

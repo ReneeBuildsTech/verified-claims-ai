@@ -29,7 +29,7 @@ variable "run_macie_job" {
 }
 
 variable "copy_enabled" {
-  description = "When false (default) the Lambda runs every guard and logs raw/flagged/would-copy counts and its decision, but copies nothing. Set true only after the finding/result field paths are validated against real Macie output."
+  description = "When false (default) the Lambda runs every guard and logs raw/flagged/would-copy counts and its decision, but copies nothing. When true it copies unflagged objects once every guard passes. The finding/result field paths were validated against real Macie output (job 2 dry run, then a real copy run; ADR 0003 and docs/evidence/phase1-macie-detection.md). A copy is still exposed to the scan-to-copy gap (ADR 0003)."
   type        = bool
   default     = false
 }
