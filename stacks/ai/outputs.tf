@@ -48,3 +48,28 @@ output "custom_data_identifier_ids_csv" {
     aws_macie2_custom_data_identifier.commercial_member_id.id,
   ])
 }
+
+output "knowledge_base_id" {
+  description = "Claims knowledge base ID."
+  value       = aws_bedrockagent_knowledge_base.claims.id
+}
+
+output "data_source_id" {
+  description = "Cleared-bucket data source ID."
+  value       = aws_bedrockagent_data_source.cleared.data_source_id
+}
+
+output "guardrail_id" {
+  description = "Claims guardrail ID."
+  value       = aws_bedrock_guardrail.claims.guardrail_id
+}
+
+output "guardrail_version" {
+  description = "Pinned numbered guardrail version (never DRAFT)."
+  value       = aws_bedrock_guardrail_version.claims.version
+}
+
+output "invocation_log_group" {
+  description = "Bedrock invocation log group; null when enable_invocation_logging is false."
+  value       = one(aws_cloudwatch_log_group.bedrock_invocations[*].name)
+}
