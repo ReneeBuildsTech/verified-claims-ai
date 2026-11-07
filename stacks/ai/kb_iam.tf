@@ -131,12 +131,6 @@ data "aws_iam_policy_document" "kb_query" {
     resources = [local.kb_arn]
   }
 
-  statement {
-    sid       = "RetrieveAndGenerateOnThisKb"
-    actions   = ["bedrock:RetrieveAndGenerate"]
-    resources = [local.kb_arn]
-  }
-
   # Allowed only when the request names this guardrail at its pinned numbered
   # version. There is no other InvokeModel allow, so a call without the guardrail
   # (or with DRAFT or another version) is an implicit deny.
