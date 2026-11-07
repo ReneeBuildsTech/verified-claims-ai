@@ -8,5 +8,10 @@
     "name": "commercial-member-id",
     "description": "Commercial plan member ID in the planted format: 3 uppercase letters followed by 9 digits. Pattern-only (no keyword proximity is available in guardrail regexes).",
     "pattern": "[A-Z]{3}[0-9]{9}"
+  },
+  "digit_run": {
+    "name": "digit-run-9-17",
+    "description": "Any run of 9 to 17 digits: catches bare bank-account-style and routing-style numbers that the built-in entities miss without keyword context. No boundary and no lookaround, so it also blocks phone numbers without separators, epoch timestamps, ZIP+4 and similar long digit runs. Evaded by separators (spaces, hyphens, dots) that leave no run of 9 or more digits, and by non-ASCII digits.",
+    "pattern": "[0-9]{9,17}"
   }
 }

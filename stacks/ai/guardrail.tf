@@ -14,8 +14,10 @@ locals {
   # exactly what is deployed. Guardrail regexes support no lookaround.
   guardrail_patterns = jsondecode(file("${path.module}/guardrail_patterns.json"))
 
-  # Built-in entities blocked in both directions. There is deliberately no bare
-  # 9-digit regex for routing numbers: US_BANK_ROUTING_NUMBER is the control.
+  # Built-in entities blocked in both directions. The bank account and routing
+  # entities need keyword context, so the digit_run regex ([0-9]{9,17}) backs them
+  # up for bare numbers; its trade-offs (also blocks other long digit runs, evaded
+  # by separators) are in its description in guardrail_patterns.json.
   guardrail_pii_entities = [
     "CREDIT_DEBIT_CARD_NUMBER",
     "US_BANK_ACCOUNT_NUMBER",
