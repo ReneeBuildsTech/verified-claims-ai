@@ -1,0 +1,94 @@
+{
+  "retrievalResults": [
+    {
+      "content": {
+        "text": "Placeholder claim record 1.",
+        "type": "TEXT"
+      },
+      "location": {
+        "s3Location": {
+          "uri": "s3://example-cleared-bucket/claim-1.json"
+        },
+        "type": "S3"
+      },
+      "metadata": {
+        "x-amz-bedrock-kb-chunk-id": "chunk-id-1",
+        "x-amz-bedrock-kb-data-source-id": "DATASOURCE_ID",
+        "x-amz-bedrock-kb-source-file-modality": "TEXT"
+      },
+      "score": 0.8031
+    },
+    {
+      "content": {
+        "text": "Placeholder claim record 2.",
+        "type": "TEXT"
+      },
+      "location": {
+        "s3Location": {
+          "uri": "s3://example-cleared-bucket/claim-2.json"
+        },
+        "type": "S3"
+      },
+      "metadata": {
+        "x-amz-bedrock-kb-chunk-id": "chunk-id-2",
+        "x-amz-bedrock-kb-data-source-id": "DATASOURCE_ID",
+        "x-amz-bedrock-kb-source-file-modality": "TEXT"
+      },
+      "score": 0.7941
+    },
+    {
+      "content": {
+        "text": "Placeholder claim record 3.",
+        "type": "TEXT"
+      },
+      "location": {
+        "s3Location": {
+          "uri": "s3://example-cleared-bucket/claim-3.json"
+        },
+        "type": "S3"
+      },
+      "metadata": {
+        "x-amz-bedrock-kb-chunk-id": "chunk-id-3",
+        "x-amz-bedrock-kb-data-source-id": "DATASOURCE_ID",
+        "x-amz-bedrock-kb-source-file-modality": "TEXT"
+      },
+      "score": 0.792
+    },
+    {
+      "content": {
+        "text": "Placeholder claim record 4.",
+        "type": "TEXT"
+      },
+      "location": {
+        "s3Location": {
+          "uri": "s3://example-cleared-bucket/claim-4.json"
+        },
+        "type": "S3"
+      },
+      "metadata": {
+        "x-amz-bedrock-kb-chunk-id": "chunk-id-4",
+        "x-amz-bedrock-kb-data-source-id": "DATASOURCE_ID",
+        "x-amz-bedrock-kb-source-file-modality": "TEXT"
+      },
+      "score": 0.7919
+    },
+    {
+      "content": {
+        "text": "Placeholder claim record 5.",
+        "type": "TEXT"
+      },
+      "location": {
+        "s3Location": {
+          "uri": "s3://example-cleared-bucket/claim-5.json"
+        },
+        "type": "S3"
+      },
+      "metadata": {
+        "x-amz-bedrock-kb-chunk-id": "chunk-id-5",
+        "x-amz-bedrock-kb-data-source-id": "DATASOURCE_ID",
+        "x-amz-bedrock-kb-source-file-modality": "TEXT"
+      },
+      "score": 0.7914
+    }
+  ]
+}

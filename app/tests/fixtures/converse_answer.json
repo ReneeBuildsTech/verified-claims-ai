@@ -1,0 +1,97 @@
+{
+  "metrics": {
+    "latencyMs": 1716
+  },
+  "output": {
+    "message": {
+      "content": [
+        {
+          "text": "Placeholder answer text."
+        }
+      ],
+      "role": "assistant"
+    }
+  },
+  "stopReason": "end_turn",
+  "trace": {
+    "guardrail": {
+      "actionReason": "No action.",
+      "inputAssessment": {
+        "GUARDRAIL_ID": {
+          "appliedGuardrailDetails": {
+            "guardrailArn": "ARN_REDACTED",
+            "guardrailId": "GUARDRAIL_ID",
+            "guardrailOrigin": [
+              "REQUEST"
+            ],
+            "guardrailOwnership": "SELF",
+            "guardrailVersion": "1"
+          },
+          "invocationMetrics": {
+            "guardrailCoverage": {
+              "textCharacters": {
+                "guarded": 100,
+                "total": 1532
+              }
+            },
+            "guardrailProcessingLatency": 200,
+            "usage": {
+              "automatedReasoningPolicies": 0,
+              "automatedReasoningPolicyUnits": 0,
+              "contentPolicyImageUnits": 0,
+              "contentPolicyUnits": 0,
+              "contextualGroundingPolicyUnits": 0,
+              "sensitiveInformationPolicyFreeUnits": 1,
+              "sensitiveInformationPolicyUnits": 1,
+              "topicPolicyUnits": 1,
+              "wordPolicyUnits": 0
+            }
+          }
+        }
+      },
+      "modelOutput": [],
+      "outputAssessments": {
+        "GUARDRAIL_ID": [
+          {
+            "appliedGuardrailDetails": {
+              "guardrailArn": "ARN_REDACTED",
+              "guardrailId": "GUARDRAIL_ID",
+              "guardrailOrigin": [
+                "REQUEST"
+              ],
+              "guardrailOwnership": "SELF",
+              "guardrailVersion": "1"
+            },
+            "invocationMetrics": {
+              "guardrailCoverage": {
+                "textCharacters": {
+                  "guarded": 733,
+                  "total": 733
+                }
+              },
+              "guardrailProcessingLatency": 283,
+              "usage": {
+                "automatedReasoningPolicies": 0,
+                "automatedReasoningPolicyUnits": 0,
+                "contentPolicyImageUnits": 0,
+                "contentPolicyUnits": 0,
+                "contextualGroundingPolicyUnits": 0,
+                "sensitiveInformationPolicyFreeUnits": 1,
+                "sensitiveInformationPolicyUnits": 1,
+                "topicPolicyUnits": 1,
+                "wordPolicyUnits": 0
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "usage": {
+    "cacheReadInputTokens": 0,
+    "cacheWriteInputTokens": 0,
+    "inputTokens": 491,
+    "outputTokens": 242,
+    "totalTokens": 733
+  }
+}

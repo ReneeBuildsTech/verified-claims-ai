@@ -1,0 +1,9 @@
+{
+  "Error": {
+    "Code": "AccessDeniedException",
+    "Message": "User: ARN_REDACTED is not authorized to perform: bedrock:InvokeModel on resource: ARN_REDACTED because no identity-based policy allows the bedrock:InvokeModel action"
+  },
+  "ResponseMetadata": {
+    "HTTPStatusCode": 403
+  }
+}
