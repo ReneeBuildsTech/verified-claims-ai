@@ -3,7 +3,8 @@
 A synthetic-data AWS project. 500 generated insurance claims go into a raw bucket, Amazon Macie screens them, and only
 objects Macie did not flag are copied to a cleared bucket. A Bedrock knowledge base is built from the cleared bucket
 alone, and a command-line tool (`app/kb_query.py`) answers questions with Retrieve and Converse under a pinned
-guardrail version.
+guardrail version. It is framed as a property and casualty insurer's claims-handling platform on synthetic data, with
+payment and health identifiers planted to test detection.
 
 **All data is synthetic.** `data/generate.py` creates it; 300 claims carry planted card, bank account, routing number,
 Medicare ID and commercial member ID fields, and 200 are clean. The generated files and their manifest are gitignored.
@@ -25,8 +26,10 @@ flowchart TD
     results --> fn
     raw --> fn
     fn -->|"unflagged objects only"| cleared[("Cleared bucket")]
+    cleared -->|"app/kb_tag.py, kb-tag role"| tags["Metadata file per claim<br/>line: property or auto"]
+    tags -->|"written back"| cleared
     cleared -->|"ingestion job, kb-ingest role"| kb["Knowledge base<br/>Titan Text Embeddings V2, chunking NONE<br/>S3 Vectors index"]
-    cli["app/kb_query.py, kb-query role"] -->|"question"| ret["Retrieve"]
+    cli["app/kb_query.py, one of three query roles"] -->|"question"| ret["Retrieve<br/>filtered on line"]
     ret --> kb
     kb -->|"chunks"| conv["Converse, Haiku 4.5 profile<br/>pinned numbered guardrail"]
     conv --> ans["Answer with cited sources,<br/>or the block message"]
@@ -46,6 +49,36 @@ the Terraform starts the knowledge base ingestion job; a person with the kb-inge
 Managed identifiers have no detector for routing numbers or commercial member IDs, so job 1 missed the 23 objects that
 held only those. Job 2 adds two custom identifiers. Details and per-type tables:
 `docs/evidence/phase1-macie-detection.md`.
+
+## Identity-aware retrieval
+
+The name of the role the CLI assumes selects which claims it retrieves
+([ADR 0010](docs/adr/0010-identity-aware-retrieval.md)):
+
+| Role name ends in | Persona | Loss types | Claims |
+|---|---|---|---:|
+| `-kb-query-property` | property adjuster | water damage, wind damage, fire, theft | 124 |
+| `-kb-query-auto` | auto adjuster | collision, glass breakage | 76 |
+| `-kb-query` | supervisor | all | 200 |
+
+Any other role is refused before it is assumed, and no flag or environment variable sets the lines. The application
+enforces this rule, not IAM: each query role can call `Retrieve` directly with no filter.
+
+The filter reads a `line` value that the tagging step writes. After every copy to the cleared bucket, run
+`app/kb_tag.py` as the kb-tag role, then run ingestion a second time as kb-ingest. An untagged claim is not returned
+through the CLI. The tagger reads `CLEARED_BUCKET` and `KB_TAG_ROLE_ARN` and is a dry run unless `--apply` is given:
+
+```
+python -I -B app/kb_tag.py            # dry run: counts only
+python -I -B app/kb_tag.py --apply    # writes one metadata file per claim
+```
+
+`scripts/prove_persona_filter.py` checks the filter against the live knowledge base using only `sts:AssumeRole` and
+`Retrieve`. It reads `KB_ID`, `KB_PROPERTY_ROLE_ARN`, `KB_AUTO_ROLE_ARN` and `KB_QUERY_ROLE_ARN`. Measured results:
+`docs/evidence/phase1-identity-retrieval.md`.
+
+The capture script, `scripts/capture/phase1_capture.py`, also asks each persona two questions. It needs the generated
+claims in `data/out/` and `KB_QUERY_ROLE_ARN` set to the supervisor role.
 
 ## Opt-in switches
 
@@ -91,8 +124,8 @@ The repo records no dollar figure for any of these.
 
 To ask a question, the CLI reads `KB_ID`, `GUARDRAIL_ID`, `GUARDRAIL_VERSION` (numeric only; DRAFT is refused) and
 `KB_QUERY_ROLE_ARN`, or the matching `--kb-id`, `--guardrail-id`, `--guardrail-version` and `--role-arn` flags.
-`KB_QUERY_ROLE_ARN` is the ARN of the project's kb-query IAM role, named `verified-claims-ai-kb-query` (the project
-name plus `-kb-query`, from `stacks/ai/kb_iam.tf`). The CLI exits 0 when it answers, 1 on error and 3 when the
+`KB_QUERY_ROLE_ARN` is the ARN of one of the three query roles, such as `verified-claims-ai-kb-query` (the project
+name plus `-kb-query`, from `stacks/ai/kb_iam.tf`); its name selects the lines retrieved. The CLI exits 0 when it answers, 1 on error and 3 when the
 guardrail intervenes.
 
 The CLI needs boto3 and nothing else outside the standard library. The repo has no requirements file for `app/`; the
@@ -109,6 +142,8 @@ None of these call AWS. Run them from the repo root:
 
 ```
 python -I -B app/tests/test_kb_query.py
+python -I -B app/tests/test_kb_tag.py
+python -I -B scripts/tests/test_prove_persona_filter.py
 python -I -B scripts/tests/test_guardrail_patterns.py      # the data sweep needs data/generate.py output
 python -I -B scripts/tests/test_analyze_findings.py
 python -I -B scripts/tests/test_prove_custom_identifiers.py
@@ -129,8 +164,12 @@ environment, such as a virtualenv. Generate local data first with `pip install -
   [ADR 0001](docs/adr/0001-retrieve-plus-converse.md).
 - The scan-to-copy gap: the copy pins no object version or ETag, so an object overwritten between scan and copy would be
   copied unscanned: [ADR 0003](docs/adr/0003-macie-scan-gate.md).
-- In this deployment one IAM user is trusted to assume both human roles, so the role split limits what a session can do,
-  not who can do it: [ADR 0004](docs/adr/0004-role-split.md).
+- In this deployment one IAM user is trusted to assume the query, ingestion and tagging roles, so the role split limits
+  what a session can do, not who can do it: [ADR 0004](docs/adr/0004-role-split.md).
+- The line-of-business rule is enforced by the application, not by IAM:
+  [ADR 0010](docs/adr/0010-identity-aware-retrieval.md).
+- The guardrail can block legitimate questions, depending on wording:
+  [evidence](docs/evidence/phase1-identity-retrieval.md).
 - With invocation logging on, the log holds unmasked prompt and response text and, in the one entry checked, the input
   text of an embedding call: [ADR 0007](docs/adr/0007-invocation-logging.md).
 - Every guardrail and answer measurement was taken with Haiku 4.5 and may not carry over to another model:

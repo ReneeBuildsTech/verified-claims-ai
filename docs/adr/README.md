@@ -12,3 +12,4 @@ limits) and, where the repo records any, Alternatives considered. Facts and numb
 | [0005](0005-chunking-none.md) | Chunking NONE: one object, one chunk, one citation | Accepted | 2026-11-07 |
 | [0006](0006-model-choice.md) | Default generation model: Haiku 4.5 | Accepted | 2026-11-07 |
 | [0007](0007-invocation-logging.md) | Bedrock invocation logging is opt-in | Accepted | 2026-11-07 |
+| [0010](0010-identity-aware-retrieval.md) | Identity-aware retrieval by line of business | Accepted | 2026-12-12 |

@@ -18,6 +18,9 @@ running ingestion, and Bedrock delivering invocation logs. Each gets its own rol
 | kb-ingest | principals in a local-only variable (at least one) | 1 / 3: start, get and list ingestion jobs on the KB |
 | logging delivery | Bedrock service; trust requires the account and any Bedrock resource in the Region | 1 / 2: create a log stream and put events, on one stream |
 
+Note (2026-12-12): [0010](0010-identity-aware-retrieval.md) adds three roles: two persona query roles
+(`kb-query-property`, `kb-query-auto`) and `kb-tag`.
+
 - The raw bucket is not referenced in any of these policies (0 occurrences of its name in each).
 - **Two-step trust pin.** The knowledge base needs the service role before it exists, so its ID is unknown at first
   apply. The first apply trusted `knowledge-base/*` in the account and Region; a second apply set `kb_trust_pin_id`

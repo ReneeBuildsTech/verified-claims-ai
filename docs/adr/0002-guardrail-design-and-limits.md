@@ -64,6 +64,8 @@ Measured results (`docs/evidence/phase1-kb-guardrail.md`):
   results.
 - The guardrail does not assess retrieved chunks (ADR 0001).
 - Invocation logs hold unmasked prompts and responses, including blocked ones (evidence, finding 4).
+- Note (2026-12-12): legitimate questions and answers can be blocked too, depending on wording
+  (`docs/evidence/phase1-identity-retrieval.md`).
 
 ## Alternatives considered
 

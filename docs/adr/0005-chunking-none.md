@@ -19,6 +19,8 @@ repo.
   accepts 256, 512 or 1,024; 1,024 is the default. The S3 Vectors index uses cosine distance and the same dimension
   variable as the knowledge base.
 - `app/kb_query.py` calls `Retrieve` with only a result count (default 5) and lists each distinct source once.
+  - Note (2026-12-12): "only a result count" is superseded by [0010](0010-identity-aware-retrieval.md): each
+    `Retrieve` call now also carries a filter on the claim's line of business.
 - Ingestion result (evidence): 200 scanned, 200 indexed, 0 failed; the index holds 200 vectors with 200 distinct keys.
   The data deletion policy is `DELETE`.
 
