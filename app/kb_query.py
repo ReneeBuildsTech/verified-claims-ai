@@ -4,11 +4,24 @@
 Phase 2's API will wrap ask() / main(); nothing here is specific to a terminal except main().
 
 Flow
-  1. Assume the kb-query role.
-  2. Retrieve the top chunks for the question from the knowledge base.
+  1. Assume the query role (supervisor or persona).
+  2. Retrieve the top chunks for the question from the knowledge base, filtered to the
+     lines of business that role may see.
   3. Converse with the generation model (a US inference profile), passing the chunks
      as the system prompt and the question as the user message, with the guardrail
      pinned to a NUMBERED version. DRAFT and non-numeric versions are refused.
+
+Persona
+  The name of the role in --role-arn decides which claims are retrieved:
+    ...-kb-query-property   property claims
+    ...-kb-query-auto       auto claims
+    ...-kb-query            both (the supervisor)
+  Any other role is refused before it is assumed. No flag or environment variable sets
+  the lines. Every Retrieve call filters on the "line" metadata that app/kb_tag.py
+  writes, so a claim without it is not returned.
+
+  This application enforces the rule, IAM does not: each query role can call Retrieve
+  directly without a filter and see every line.
 
 Why not RetrieveAndGenerate: as the kb-query role it is denied (it calls
 bedrock:GetInferenceProfile as the caller), and AWS documents that its internal
@@ -62,6 +75,14 @@ SYSTEM_PROMPT = (
 )
 NO_RECORDS = "No matching claim records were found."
 
+LINES = ("property", "auto")
+# Role-name suffix to the lines that role may retrieve.
+PERSONA_LINES = {
+    "-kb-query-property": ("property",),
+    "-kb-query-auto": ("auto",),
+    "-kb-query": LINES,
+}
+
 
 class CliError(Exception):
     """A configuration or input problem reported as a one-line error."""
@@ -82,6 +103,16 @@ def build_parser():
     return p
 
 
+def persona_lines(role_arn):
+    """The lines of business for a query role, decided by the role name alone."""
+    _, found, path = role_arn.partition(":role/")
+    name = path.split("/")[-1]
+    for suffix, lines in PERSONA_LINES.items():
+        if found and name.endswith(suffix):
+            return lines
+    raise CliError("the role is not a query role: its name must end in " + ", ".join(PERSONA_LINES))
+
+
 def resolve_config(args, env):
     cfg = {
         "kb_id": args.kb_id or env.get("KB_ID"),
@@ -97,6 +128,7 @@ def resolve_config(args, env):
     missing = [k for k in ("kb_id", "guardrail_id", "guardrail_version", "role_arn") if not cfg[k]]
     if missing:
         raise CliError("missing configuration: " + ", ".join(missing))
+    cfg["lines"] = persona_lines(cfg["role_arn"])
     if not re.fullmatch(r"[0-9]+", cfg["guardrail_version"]):
         raise CliError("guardrail version must be a number; DRAFT is not allowed")
     if not 1 <= cfg["results"] <= 100:
@@ -109,7 +141,7 @@ def resolve_config(args, env):
 
 
 def make_clients(cfg):
-    """Assume the kb-query role and return (agent_runtime, bedrock_runtime) clients."""
+    """Assume the query role and return (agent_runtime, bedrock_runtime) clients."""
     import boto3
 
     creds = boto3.client("sts", region_name=cfg["region"]).assume_role(
@@ -134,12 +166,23 @@ def retrieved_chunks(response):
     return out
 
 
+def line_filter(lines):
+    """The Retrieve metadata filter for these lines; CliError rather than an unfiltered call."""
+    if not isinstance(lines, (tuple, list)) or not lines or any(line not in LINES for line in lines):
+        raise CliError("retrieval lines are missing or invalid")
+    equals = [{"equals": {"key": "line", "value": line}} for line in LINES if line in lines]
+    return equals[0] if len(equals) == 1 else {"orAll": equals}
+
+
 def ask(cfg, agent, runtime):
     """Return {"intervened": bool, "text": str, "uris": [str], "stop_reason": str|None}."""
+    metadata_filter = line_filter(cfg.get("lines"))
     retrieved = agent.retrieve(
         knowledgeBaseId=cfg["kb_id"],
         retrievalQuery={"text": cfg["question"]},
-        retrievalConfiguration={"vectorSearchConfiguration": {"numberOfResults": cfg["results"]}},
+        retrievalConfiguration={
+            "vectorSearchConfiguration": {"numberOfResults": cfg["results"], "filter": metadata_filter}
+        },
     )
     chunks = retrieved_chunks(retrieved)
     if not chunks:

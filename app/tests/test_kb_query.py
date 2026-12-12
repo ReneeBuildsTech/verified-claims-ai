@@ -18,6 +18,7 @@ import json
 import re
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("kb_query", HERE.parent / "kb_query.py")
@@ -59,7 +60,7 @@ class FakeRuntime:
         return copy.deepcopy(self.response)
 
 
-ENV = {"KB_ID": "KBID", "GUARDRAIL_ID": "GID", "GUARDRAIL_VERSION": "1", "KB_QUERY_ROLE_ARN": "ROLE"}
+ENV = {"KB_ID": "KBID", "GUARDRAIL_ID": "GID", "GUARDRAIL_VERSION": "1", "KB_QUERY_ROLE_ARN": "arn:aws:iam::ACCOUNT:role/example-kb-query"}
 
 
 def run(argv, env=ENV, agent=None, runtime=None):
@@ -206,6 +207,81 @@ class Config(unittest.TestCase):
 
     def test_usage_error_exit_code_is_distinct_from_intervention(self):
         self.assertNotIn(2, (kb.EXIT_OK, kb.EXIT_ERROR, kb.EXIT_INTERVENED))
+
+
+PROPERTY = {"equals": {"key": "line", "value": "property"}}
+AUTO = {"equals": {"key": "line", "value": "auto"}}
+
+
+def role_env(name):
+    return dict(ENV, KB_QUERY_ROLE_ARN=f"arn:aws:iam::ACCOUNT:role/{name}")
+
+
+class Persona(unittest.TestCase):
+    def test_each_persona_sends_its_exact_filter(self):
+        cases = {
+            "example-kb-query-property": PROPERTY,
+            "example-kb-query-auto": AUTO,
+            "example-kb-query": {"orAll": [PROPERTY, AUTO]},
+            "some/path/example-kb-query-auto": AUTO,
+        }
+        for name, expected in cases.items():
+            with self.subTest(role=name):
+                code, _, err, agent, _ = run(["q"], env=role_env(name))
+                self.assertEqual((code, err), (kb.EXIT_OK, ""))
+                (call,) = agent.calls
+                self.assertEqual(
+                    call["retrievalConfiguration"],
+                    {"vectorSearchConfiguration": {"numberOfResults": 5, "filter": expected}},
+                )
+
+    def test_role_arn_flag_decides_the_persona(self):
+        argv = ["q", "--role-arn", "arn:aws:iam::ACCOUNT:role/example-kb-query-auto"]
+        _, _, _, agent, _ = run(argv)
+        self.assertEqual(agent.calls[0]["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"], AUTO)
+
+    def test_other_roles_are_refused_before_any_client_is_built(self):
+        arns = [f"arn:aws:iam::ACCOUNT:role/{name}" for name in (
+            "example-kb-query-propertyx", "example-kb-query-autox", "example-kb-queryx",
+            "example-kb-query-Property", "example-kb-ingest", "example-kb-tag", "kb-query",
+            "example-kb-query/other", "example-kb-query/",
+        )]
+        arns += ["ROLE", "example-kb-query", "arn:aws:sts::ACCOUNT:assumed-role/example-kb-query"]
+        for arn in arns:
+            with self.subTest(arn=arn):
+                built, out, err = [], io.StringIO(), io.StringIO()
+                env = dict(ENV, KB_QUERY_ROLE_ARN=arn)
+                with mock.patch.object(kb, "make_clients", side_effect=built.append):
+                    code = kb.main(["q"], env=env, out=out, err=err)
+                    injected = kb.main(["q"], env=env, clients=built.append, out=out, err=err)
+                self.assertEqual((code, injected, built, out.getvalue()), (kb.EXIT_ERROR, kb.EXIT_ERROR, [], ""))
+                self.assertEqual(err.getvalue().count("\n"), 2)
+                self.assertNotIn(arn if ":" in arn else "arn:", err.getvalue())
+                self.assertNotIn("ACCOUNT", err.getvalue())
+
+    def test_environment_cannot_set_the_lines(self):
+        env = dict(role_env("example-kb-query-auto"), LINES="property", KB_QUERY_LINES="property")
+        _, _, _, agent, _ = run(["q"], env=env)
+        self.assertEqual(agent.calls[0]["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"], AUTO)
+
+    def test_ask_without_valid_lines_never_retrieves(self):
+        base = {"kb_id": "KBID", "question": "q", "results": 5}
+        bad = ({}, {"lines": None}, {"lines": ()}, {"lines": []}, {"lines": "auto"},
+               {"lines": ("marine",)}, {"lines": ("auto", "marine")}, {"lines": (None,)})
+        for extra in bad:
+            with self.subTest(lines=extra):
+                agent, runtime = FakeAgent(fixture("retrieve_answer.json")), FakeRuntime()
+                with self.assertRaises(kb.CliError):
+                    kb.ask(dict(base, **extra), agent, runtime)
+                self.assertEqual(agent.calls + runtime.calls, [])
+
+    def test_filtered_retrieve_with_no_results_prints_no_records(self):  # built by hand: not captured
+        agent = FakeAgent({"retrievalResults": []})
+        code, out, err, _, runtime = run(["q"], env=role_env("example-kb-query-property"), agent=agent)
+        self.assertEqual((code, err), (kb.EXIT_OK, ""))
+        self.assertEqual(out, f"{kb.NO_RECORDS}\n\nGuardrail: NONE\n")
+        self.assertEqual(agent.calls[0]["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"], PROPERTY)
+        self.assertEqual(runtime.calls, [])
 
 
 class Documentation(unittest.TestCase):
