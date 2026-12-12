@@ -94,7 +94,7 @@ variable "enable_invocation_logging" {
 }
 
 variable "kb_query_principal_arns" {
-  description = "IAM principal ARNs allowed to assume the kb-query role. No default: set in a local-only tfvars file."
+  description = "IAM principal ARNs allowed to assume the kb-query, kb-query-property and kb-query-auto roles. No default: set in a local-only tfvars file."
   type        = list(string)
 
   validation {
@@ -104,7 +104,7 @@ variable "kb_query_principal_arns" {
 }
 
 variable "kb_ingest_principal_arns" {
-  description = "IAM principal ARNs allowed to assume the kb-ingest role. No default: set in a local-only tfvars file."
+  description = "IAM principal ARNs allowed to assume the kb-ingest and kb-tag roles. No default: set in a local-only tfvars file."
   type        = list(string)
 
   validation {

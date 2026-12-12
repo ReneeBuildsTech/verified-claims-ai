@@ -55,6 +55,8 @@ unguarded calls through.
   the condition would defeat the requirement. Possible hardening, not applied: an explicit Deny on
   `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` with `StringNotEquals` on
   `bedrock:GuardrailIdentifier` at the pinned version, as in the AWS page's examples.
+  - Note (2026-12-12): the three Allow statements now apply to all three query roles, which share this policy
+    ([0010](0010-identity-aware-retrieval.md)).
 - **Input tags.** The AWS page says a caller can skip guardrail evaluation of its prompt by using guardrail input
   tags, while the response is still evaluated. `kb_query.py` does not use input tags, but nothing in IAM stops another
   caller of the role from doing so. Input-side checks on the question are therefore not guaranteed; output checks are.
