@@ -1,4 +1,4 @@
-# ---- IAM for the knowledge base: service role + two roles for people and the CLI ----
+# ---- IAM for the knowledge base: service role + five roles for people and the CLI ----
 
 locals {
   kb_arn              = aws_bedrockagent_knowledge_base.claims.arn
@@ -197,4 +197,74 @@ resource "aws_iam_role_policy" "kb_ingest" {
   name   = "kb-ingest"
   role   = aws_iam_role.kb_ingest.id
   policy = data.aws_iam_policy_document.kb_ingest.json
+}
+
+# ---- persona query roles: same trust and permissions as kb-query ----
+
+resource "aws_iam_role" "kb_query_persona" {
+  for_each = toset(["property", "auto"])
+
+  name               = "${local.kb_query_name}-${each.key}"
+  assume_role_policy = data.aws_iam_policy_document.kb_query_trust.json
+  tags               = local.kb_tags
+}
+
+resource "aws_iam_role_policy" "kb_query_persona" {
+  for_each = aws_iam_role.kb_query_persona
+
+  name   = "kb-query"
+  role   = each.value.id
+  policy = data.aws_iam_policy_document.kb_query.json
+}
+
+# ---- kb-tag: read cleared objects and write their metadata sidecars, nothing else ----
+
+resource "aws_iam_role" "kb_tag" {
+  name               = "${var.project}-kb-tag"
+  assume_role_policy = data.aws_iam_policy_document.kb_ingest_trust.json
+  tags               = local.kb_tags
+}
+
+data "aws_iam_policy_document" "kb_tag" {
+  statement {
+    sid       = "ListClearedBucket"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.cleared.arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceAccount"
+      values   = [local.account_id]
+    }
+  }
+
+  statement {
+    sid       = "ReadClearedObjects"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.cleared.arn}/*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceAccount"
+      values   = [local.account_id]
+    }
+  }
+
+  statement {
+    sid       = "WriteMetadataSidecarsOnly"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.cleared.arn}/*.metadata.json"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceAccount"
+      values   = [local.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "kb_tag" {
+  name   = "kb-tag"
+  role   = aws_iam_role.kb_tag.id
+  policy = data.aws_iam_policy_document.kb_tag.json
 }
