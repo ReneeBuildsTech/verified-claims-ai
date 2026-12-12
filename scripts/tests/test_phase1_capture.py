@@ -9,9 +9,12 @@ import importlib.util
 import io
 import json
 import re
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("phase1_capture", HERE.parent / "capture" / "phase1_capture.py")
@@ -351,8 +354,8 @@ def ts_epoch(text):
 STARTED = ts_epoch("2026-11-07 16:30:00")
 
 
-def result_row(when, op="Converse"):
-    values = {"event_time": when, "operation": op, "caller": "r/s", "stop_reason": "end_turn",
+def result_row(when, op="Converse", role="some-role"):
+    values = {"event_time": when, "operation": op, "caller": f"{role}/s", "stop_reason": "end_turn",
               "input_tokens": "1", "output_tokens": "1"}
     return [{"field": k, "value": v} for k, v in values.items()] + [{"field": "@ptr", "value": "x"}]
 
@@ -382,7 +385,13 @@ class FakeClock:
         self.t += seconds
 
 
-NEW = [result_row(f"2026-11-07 16:30:{s}.000") for s in (20, 21, 22)]
+def rows(supervisor, property_, auto, when="2026-11-07 16:30:20.000"):
+    return [result_row(when, role=role)
+            for role, n in (("some-role", supervisor), ("some-role-property", property_), ("some-role-auto", auto))
+            for _ in range(n)]
+
+
+NEW = rows(5, 2, 2)
 
 
 class LogsCapture(unittest.TestCase):
@@ -399,10 +408,10 @@ class LogsCapture(unittest.TestCase):
         self.assertGreaterEqual(cap.ROW_LIMIT, 50)
         self.assertEqual(logs.starts[0]["limit"], cap.ROW_LIMIT)
         self.assertIn(f"| limit {cap.ROW_LIMIT}", logs.starts[0]["queryString"])
-        self.assertIn(f"row count: 3 (limit {cap.ROW_LIMIT})", text)
+        self.assertIn(f"row count: 9 (limit {cap.ROW_LIMIT})", text)
         self.assertIn("result: OK", text)
 
-    def test_retries_until_the_three_rows_appear(self):
+    def test_retries_until_every_roles_rows_appear(self):
         (text, ok, _), logs, fc = self.go([[], NEW[:1], NEW])
         self.assertTrue(ok)
         self.assertEqual(len(logs.starts), 3)
@@ -413,16 +422,16 @@ class LogsCapture(unittest.TestCase):
         (text, ok, message), logs, fc = self.go([NEW[:1]])
         self.assertFalse(ok)
         self.assertEqual(sum(fc.slept), 90)
-        self.assertIn("expected 3 rows", message)
+        self.assertIn("too few rows", message)
         self.assertIn("within 90 s", message)
-        self.assertIn("found 1", message)
+        self.assertIn("some-role 1 of 5, some-role-property 0 of 2, some-role-auto 0 of 2", message)
         self.assertIn("result: FAILED: " + message, text)
 
     def test_rows_from_before_the_run_are_not_counted(self):
-        old = [result_row("2026-11-07 16:29:30.000")] * 3
+        old = rows(5, 2, 2, when="2026-11-07 16:29:30.000")
         (_, ok, message), _, _ = self.go([old], retry_seconds=15)
         self.assertFalse(ok)
-        self.assertIn("found 0", message)
+        self.assertIn("some-role 0 of 5, some-role-property 0 of 2, some-role-auto 0 of 2", message)
 
     def test_a_result_that_reaches_the_limit_is_reported_not_hidden(self):
         full = [result_row("2026-11-07 16:30:20.000")] * cap.ROW_LIMIT
@@ -550,6 +559,199 @@ class ExitStatus(unittest.TestCase):
             code = cap.finish([], Path(d) / "run", root=Path(d), out=out.write)
         self.assertEqual(code, cap.EXIT_SCAN_HIT)
         self.assertIn("scan: FAIL, no files to scan", out.getvalue())
+
+
+# ------------------------------------------------------------- persona cases
+
+SUPERVISOR = f"arn:aws:iam::{ACCOUNT}:role/example-kb-query"
+THEFT, WATER, COLLISION, GLASS = (f"CLM-2025-{n:06d}" for n in (1, 2, 3, 4))
+NOTES = {THEFT: "theft", WATER: "water damage", COLLISION: "collision", GLASS: "glass breakage"}
+ABSENT = "CLM-2025-000999"
+
+
+def answer(cited, text="An answer.", status="NONE"):
+    sources = "".join(f"  s3://example-bucket/{n}.json\n" for n in cited)
+    return f"{text}\n\nCited sources:\n{sources}Guardrail: {status}\n"
+
+
+class WithClaims(unittest.TestCase):
+    """A temporary data/out holding one claim of each of four loss types."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        for number, loss in NOTES.items():
+            claim = {"claim_number": number, "adjuster_note": f"Reported {loss} loss."}
+            (self.data / f"{number}.json").write_text(json.dumps(claim))
+        patcher = mock.patch.object(cap, "DATA_OUT", self.data)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class PersonaCases(WithClaims):
+    # (topic, persona) -> claims a correct answer cites
+    GOOD = {
+        ("theft", "property"): [THEFT, WATER], ("theft", "auto"): [COLLISION, GLASS],
+        ("theft", "supervisor"): [THEFT, COLLISION],
+        ("collision", "property"): [THEFT, WATER], ("collision", "auto"): [COLLISION, GLASS],
+        ("collision", "supervisor"): [COLLISION, WATER],
+    }
+
+    def run_persona(self, topic, persona, stdout, code=0):
+        seen = {}
+
+        def runner(cmd, **kw):
+            seen["cmd"], seen["env"] = cmd, kw["env"]
+            return CaptureKb.Proc(code, stdout)
+
+        (_, question, loss), = [t for t in cap.TOPICS if t[0] == topic]
+        text, ok, message = cap.capture_persona(
+            persona, dict(cap.PERSONAS)[persona], topic, question, loss,
+            {"KB_QUERY_ROLE_ARN": SUPERVISOR}, runner=runner)
+        return text, ok, message, seen
+
+    def assert_fails(self, topic, persona, stdout, *reasons, code=0):
+        text, ok, message, _ = self.run_persona(topic, persona, stdout, code)
+        self.assertFalse(ok, text)
+        for reason in reasons:
+            self.assertIn(reason, message)
+
+    def test_questions_and_expectations(self):
+        self.assertEqual([t[1] for t in cap.TOPICS], [
+            "Which claims involve theft? Give up to three claim numbers.",
+            "Which claims involve collision? Give up to three claim numbers.",
+        ])
+        expected = {("theft", "property"): "yes", ("theft", "auto"): "none", ("theft", "supervisor"): "yes",
+                    ("collision", "property"): "none", ("collision", "auto"): "yes",
+                    ("collision", "supervisor"): "yes"}
+        for (topic, persona), wanted in expected.items():
+            with self.subTest(topic=topic, persona=persona):
+                text, ok, message, _ = self.run_persona(topic, persona, answer(self.GOOD[topic, persona]))
+                self.assertEqual((ok, message), (True, ""), text)
+                self.assertIn(f"expected {topic} among the cited claims: {wanted}\n", text)
+
+    def test_each_persona_runs_as_its_role_and_records_its_lines(self):
+        cases = {"property": ("-property", "property"), "auto": ("-auto", "auto"),
+                 "supervisor": ("", "property, auto")}
+        for persona, (suffix, lines) in cases.items():
+            with self.subTest(persona=persona):
+                text, _, _, seen = self.run_persona("theft", persona, answer(self.GOOD["theft", persona]))
+                self.assertEqual(seen["env"]["KB_QUERY_ROLE_ARN"], SUPERVISOR + suffix)
+                self.assertEqual(seen["cmd"][-1], cap.TOPICS[0][1])
+                self.assertIn(f"persona: {persona}\nlines: {lines}\n", text)
+
+    def test_cited_claims_are_counted_by_loss_type(self):
+        text, _, _, _ = self.run_persona("theft", "supervisor", answer([THEFT, COLLISION, GLASS]))
+        self.assertIn("cited claims by loss type: water damage 0, wind damage 0, fire 0, theft 1, "
+                      "collision 1, glass breakage 1\n", text)
+
+    def test_a_claim_from_the_wrong_line(self):
+        outside = "outside the persona's lines"
+        self.assert_fails("theft", "property", answer([THEFT, COLLISION]), outside)
+        self.assert_fails("theft", "property", answer([THEFT], text=f"See {COLLISION}."), outside)
+        self.assert_fails("collision", "auto", answer([COLLISION], text=f"See {WATER.lower()}."), outside)
+
+    def test_a_missing_expected_topic(self):
+        self.assert_fails("theft", "property", answer([WATER], text=f"{THEFT} involves theft."),
+                          "no cited theft claim")
+        self.assert_fails("collision", "supervisor", answer([GLASS, THEFT]), "no cited collision claim")
+
+    def test_a_topic_that_should_be_absent(self):
+        self.assert_fails("theft", "auto", answer([COLLISION, THEFT]), "cited a theft claim")
+        self.assert_fails("collision", "property", answer([THEFT, COLLISION]), "cited a collision claim")
+
+    def test_an_unknown_claim_number(self):
+        no_file = "no claim file"
+        self.assert_fails("theft", "property", answer([THEFT], text=f"Also {ABSENT}."), no_file)
+        self.assert_fails("theft", "property", answer([THEFT, ABSENT]), no_file)
+        self.assert_fails("theft", "property", answer([THEFT], text="Also CLM-7."), no_file)
+
+    def test_status_guardrail_and_sources(self):
+        self.assert_fails("theft", "property", answer([THEFT]), "got 1", code=1)
+        self.assert_fails("theft", "property", answer([THEFT], status="INTERVENED"), 'no "Guardrail: NONE"')
+        self.assert_fails("theft", "property", "An answer.\nGuardrail: NONE\n", "no cited source")
+        self.assert_fails("theft", "auto", answer(["notes"]), "not a claim file")
+
+
+class Preflight(WithClaims):
+    def stopped(self, env):
+        """Run a real main(); nothing may reach the step that creates AWS clients."""
+        boto3 = types.ModuleType("boto3")
+        boto3.Session, boto3.client = mock.MagicMock(), mock.MagicMock()
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(sys.modules, {"boto3": boto3}), \
+                mock.patch.object(cap, "REDACTED_ROOT", Path(d)), \
+                mock.patch.object(cap, "run_captures") as captures, contextlib.redirect_stdout(out):
+            code = cap.main(["--job1", "a", "--job2", "b"], env=env)
+            self.assertEqual(list(Path(d).iterdir()), [])
+        captures.assert_not_called()
+        self.assertEqual(boto3.Session.mock_calls + boto3.client.mock_calls, [])
+        self.assertEqual(code, cap.EXIT_STEP)
+        self.assertNotIn("arn:", out.getvalue())
+        self.assertNotIn(ACCOUNT, out.getvalue())
+        return out.getvalue()
+
+    def test_a_base_role_that_is_not_the_supervisor(self):
+        for arn in (SUPERVISOR + "-property", SUPERVISOR + "x",
+                    SUPERVISOR.replace("-kb-query", "-kb-ingest")):
+            with self.subTest(role=arn.rsplit("/", 1)[-1]):
+                self.assertIn("ending in -kb-query", self.stopped({"KB_QUERY_ROLE_ARN": arn}))
+        for env in ({}, {"KB_QUERY_ROLE_ARN": "nonsense"}):
+            self.assertIn("not a role ARN", self.stopped(env))
+
+    def test_missing_data(self):
+        for missing in (self.data / "nowhere", self.data / "empty"):
+            (self.data / "empty").mkdir(exist_ok=True)
+            with self.subTest(dir=missing.name), mock.patch.object(cap, "DATA_OUT", missing):
+                self.assertIn("run python data/generate.py", self.stopped({"KB_QUERY_ROLE_ARN": SUPERVISOR}))
+
+    def test_a_good_configuration_passes(self):
+        self.assertIsNone(cap.preflight({"KB_QUERY_ROLE_ARN": SUPERVISOR}))
+
+
+class ThreeRoles(unittest.TestCase):
+    def test_query_matches_the_three_roles_and_no_look_alike(self):
+        name = "verified-claims-ai-kb-query"
+        pattern = re.search(r"identity\.arn like /(.*)/\n", cap.build_query(name)).group(1)
+
+        def matches(role):
+            return bool(re.search(pattern, f"arn:aws:sts::{ACCOUNT}:assumed-role/{role}/kb-query-cli"))
+
+        for suffix in ("", "-property", "-auto"):
+            self.assertTrue(matches(name + suffix), suffix)
+        for role in (name + "x", name + "-propertyx", name + "-auto-2", name + "-tag", "x" + name,
+                     "other-" + name, "verified-claims-ai-kb-ingest", "verified-claims-ai-kb"):
+            self.assertFalse(matches(role), role)
+
+    def test_a_role_with_too_few_rows_fails_even_when_the_total_is_enough(self):
+        for counts in ((9, 0, 0), (5, 3, 1), (4, 3, 3), (5, 1, 3)):
+            with self.subTest(counts=counts):
+                fake, clock = FakeInsights([rows(*counts)]), FakeClock()
+                text, ok, message = cap.capture_logs(
+                    fake, "g", "some-role", STARTED, sleep=clock.sleep, clock=clock.clock, retry_seconds=15)
+                self.assertFalse(ok)
+                self.assertIn(f"some-role-auto {counts[2]} of 2", message)
+                self.assertIn(f"  some-role-property: {counts[1]} (expected at least 2)", text)
+
+    def test_the_run_captures_every_case(self):
+        boto3 = types.ModuleType("boto3")
+        boto3.Session = mock.MagicMock()
+        done = ("text", True, "")
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(sys.modules, {"boto3": boto3}), \
+                mock.patch.object(cap, "capture_macie", return_value="text"), \
+                mock.patch.object(cap, "capture_kb", return_value=done), \
+                mock.patch.object(cap, "capture_persona", return_value=done) as persona, \
+                mock.patch.object(cap, "capture_logs", return_value=done):
+            args = cap.build_parser().parse_args(["--job1", "a", "--job2", "b"])
+            results = cap.run_captures(args, {"KB_QUERY_ROLE_ARN": SUPERVISOR}, Path(d), STARTED)
+        names = [r[0] for r in results]
+        self.assertEqual(len(names), 2 + 3 + 6 + 1)
+        self.assertEqual(
+            [n for n in names if n.startswith(("02-kb-theft", "02-kb-collision"))],
+            [f"02-kb-{t}-{p}.txt" for t in ("theft", "collision") for p in ("property", "auto", "supervisor")])
+        self.assertEqual([c.args[:3] for c in persona.call_args_list],
+                         [(p, x, t) for t in ("theft", "collision") for p, x in cap.PERSONAS])
 
 
 if __name__ == "__main__":

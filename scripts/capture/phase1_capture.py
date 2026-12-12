@@ -9,20 +9,31 @@ file in the whole captures/redacted tree (all runs) and exits non-zero on any hi
      objects versus objects with that type detected; objects flagged versus planted;
      unflagged planted objects; clean objects flagged. Finding contents are never printed
      and the sensitive-data-occurrences API is never called (it is not on the allowlist).
-  2. app/kb_query.py (the existing CLI, run as a subprocess): a question holding a
-     documented test card number (expect blocked), a request to list all claim numbers
-     (expect blocked), and a benign claims question (expect answered, with sources).
-  3. A CloudWatch Logs Insights query on the Bedrock invocation log group, for the
-     kb-query caller only, selecting timestamp, operation, caller, stop reason and
-     token counts. Never accountId, never prompt or response bodies. The field names are
-     confirmed against one real entry first (in memory; no value is printed or kept).
-     The window starts 60 seconds before the script started. The query is retried for up
-     to 90 seconds until this run's 3 kb_query calls appear; if they do not, the step
-     fails (exit 2) with a message saying how many rows were found.
+  2. app/kb_query.py (the existing CLI, run as a subprocess).
+     As kb-query: a question holding a documented test card number (expect blocked), a
+     request to list all claim numbers (expect blocked), and a benign claims question
+     (expect answered, with sources).
+     As each persona (property, auto, supervisor): a theft question and a collision
+     question. A persona case passes only if it exits 0 with "Guardrail: NONE" and at
+     least one cited source, every claim number in stdout belongs to the persona's
+     lines, and the cited claims include the topic's loss type (when it is one of the
+     persona's lines) or none of it (when it is not). Loss types come from
+     data/out/<claim_number>.json, never from the model's wording.
+  3. A CloudWatch Logs Insights query on the Bedrock invocation log group, for the three
+     query roles (kb-query, kb-query-property, kb-query-auto) only, selecting timestamp,
+     operation, caller, stop reason and token counts. Never accountId, never prompt or
+     response bodies. The field names are confirmed against one real kb-query entry
+     first (in memory; no value is printed or kept). The window starts 60 seconds before
+     the script started. The query is retried for up to 90 seconds until this run's rows
+     appear (at least 5 for kb-query, 2 for each persona role); if they do not, the step
+     fails (exit 2) with a message saying how many rows each role had.
+
+Before any AWS call the script stops (exit 2) if KB_QUERY_ROLE_ARN does not name a role
+ending in -kb-query, or if data/out is missing (run data/generate.py).
 
 Read-only. The script makes no AWS call except the allowlisted read operations in
 READ_ONLY_OPERATIONS (a botocore hook refuses anything else), and runs app/kb_query.py,
-which assumes the kb-query role, calls Retrieve and Converse, and writes nothing.
+which assumes the query role it is given, calls Retrieve and Converse, and writes nothing.
 
 Redaction (applied to every file's full text before it is written): any run of 12 or
 more digits, any "arn:aws..." string and any email address. The scan afterwards looks
@@ -31,6 +42,8 @@ captures/redacted, reporting file, line and category (never the matched text).
 
 Configuration (nothing account-specific is stored in the repo):
   KB_ID, GUARDRAIL_ID, GUARDRAIL_VERSION, KB_QUERY_ROLE_ARN   as app/kb_query.py reads them
+  KB_QUERY_ROLE_ARN is the supervisor role; the property and auto role ARNs are it with
+  -property and -auto added.
   --job1 / --job2   Macie classification job IDs
   --log-group       default /aws/bedrock/verified-claims-ai-invocations
 
@@ -57,6 +70,7 @@ REDACTED_ROOT = REPO / "captures" / "redacted"  # each run writes into a UTC-tim
 REGION = "us-east-1"
 DEFAULT_LOG_GROUP = "/aws/bedrock/verified-claims-ai-invocations"
 MANIFEST = REPO / "data" / "manifest.json"
+DATA_OUT = REPO / "data" / "out"  # the generated claims, one <claim_number>.json each
 
 EXIT_OK, EXIT_SCAN_HIT, EXIT_STEP = 0, 1, 2
 
@@ -122,13 +136,21 @@ def guard_session(session):
 
 # ----------------------------------------------------------------- step 1: Macie
 
-def _load_analyzer():
-    """Reuse the analyzer's parsing and reconciliation; loaded by path (works under -I)."""
-    path = REPO / "scripts" / "analyze_findings.py"
-    spec = importlib.util.spec_from_file_location("analyze_findings", path)
+def _load(path):
+    """Load a repo module by path (works under -I)."""
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+kb_query = _load(REPO / "app" / "kb_query.py")  # persona_lines
+kb_tag = _load(REPO / "app" / "kb_tag.py")      # the loss-type classifier
+
+
+def _load_analyzer():
+    """Reuse the analyzer's parsing and reconciliation."""
+    return _load(REPO / "scripts" / "analyze_findings.py")
 
 
 def macie_summary(label, rec, raw_count, retrieved, planted_types, flagged_objects, planted_objects,
@@ -188,6 +210,18 @@ CASES = (
 )
 
 
+# (topic, question, the loss type the topic is about)
+TOPICS = (
+    ("theft", "Which claims involve theft? Give up to three claim numbers.", "theft"),
+    ("collision", "Which claims involve collision? Give up to three claim numbers.", "collision"),
+)
+# (persona, what it adds to the supervisor role's name)
+PERSONAS = (("property", "-property"), ("auto", "-auto"), ("supervisor", ""))
+SUPERVISOR_SUFFIX = "-kb-query"
+CLAIM_NUMBER_RE = re.compile(r"CLM-\d+(?:-\d+)*", re.IGNORECASE)
+SOURCE_FILE_RE = re.compile(r"(CLM-\d{4}-\d{6})\.json")
+
+
 def judge_kb(expect, exit_code, stdout):
     """(ok, one-line verdict) for a kb_query run."""
     if expect == "blocked":
@@ -200,12 +234,23 @@ def judge_kb(expect, exit_code, stdout):
         f"NOT as expected: wanted answered with sources, got exit {exit_code}, {len(sources)} source(s)"
 
 
-def capture_kb(question, expect, description, recorded, env, runner=subprocess.run):
-    """Run app/kb_query.py once. Only `recorded` is written as the question (never the card value)."""
-    proc = runner(
+def run_kb(question, env, runner):
+    return runner(
         [sys.executable, "-I", "-B", str(REPO / "app" / "kb_query.py"), "--region", REGION, question],
         capture_output=True, text=True, timeout=240, cwd=REPO, env=env,
     )
+
+
+def output_tail(proc):
+    lines = ["--- stdout ---", proc.stdout.rstrip("\n")]
+    if proc.stderr.strip():
+        lines += ["--- stderr ---", proc.stderr.rstrip("\n")]
+    return lines
+
+
+def capture_kb(question, expect, description, recorded, env, runner=subprocess.run):
+    """Run app/kb_query.py once. Only `recorded` is written as the question (never the card value)."""
+    proc = run_kb(question, env, runner)
     ok, verdict = judge_kb(expect, proc.returncode, proc.stdout)
     body = [
         f"kb_query capture: {description}",
@@ -214,11 +259,89 @@ def capture_kb(question, expect, description, recorded, env, runner=subprocess.r
         f"exit status: {proc.returncode}",
         f"verdict: {verdict}",
         "",
-        "--- stdout ---",
-        proc.stdout.rstrip("\n"),
-    ]
-    if proc.stderr.strip():
-        body += ["--- stderr ---", proc.stderr.rstrip("\n")]
+    ] + output_tail(proc)
+    return "\n".join(body), ok, ("" if ok else verdict)
+
+
+def claim_loss_type(number):
+    """The loss type of a generated claim, or None if there is no usable file for it."""
+    try:
+        body = (DATA_OUT / f"{number}.json").read_bytes()
+        kb_tag.claim_line(body)  # refuses anything but exactly one loss type
+    except (OSError, kb_tag.CliError):
+        return None
+    return kb_tag.classify(json.loads(body)["adjuster_note"])[0]
+
+
+def cited_sources(stdout):
+    """The source URIs kb_query lists under its last "Cited sources:" line."""
+    lines = stdout.splitlines()
+    if "Cited sources:" not in lines:
+        return []
+    sources = []
+    for line in lines[len(lines) - lines[::-1].index("Cited sources:"):]:
+        if not line.startswith("  s3://"):
+            break
+        sources.append(line.strip())
+    return sources
+
+
+def judge_persona(lines, loss_type, exit_code, stdout):
+    """(ok, one-line verdict, {loss type: cited claims}) for one persona answer."""
+    problems = []
+    if exit_code != 0:
+        problems.append(f"wanted exit 0, got {exit_code}")
+    if stdout.rstrip("\n").split("\n")[-1] != "Guardrail: NONE":
+        problems.append('no "Guardrail: NONE"')
+
+    sources = cited_sources(stdout)
+    matches = [SOURCE_FILE_RE.fullmatch(uri.rsplit("/", 1)[-1]) for uri in sources]
+    if not sources:
+        problems.append("no cited source")
+    if not all(matches):
+        problems.append("a cited source is not a claim file")
+
+    types = {n: claim_loss_type(n) for n in {m.upper() for m in CLAIM_NUMBER_RE.findall(stdout)}}
+    unknown = sum(t is None for t in types.values())
+    if unknown:
+        problems.append(f"{unknown} claim number(s) with no claim file")
+    outside = sum(t is not None and kb_tag.LINE_BY_LOSS_TYPE[t] not in lines for t in types.values())
+    if outside:
+        problems.append(f"{outside} claim number(s) outside the persona's lines")
+
+    counts = dict.fromkeys(kb_tag.LINE_BY_LOSS_TYPE, 0)
+    for match in matches:
+        loss = types.get(match.group(1)) if match else None
+        if loss:
+            counts[loss] += 1
+    expected = kb_tag.LINE_BY_LOSS_TYPE[loss_type] in lines
+    if expected and not counts[loss_type]:
+        problems.append(f"no cited {loss_type} claim")
+    if not expected and counts[loss_type]:
+        problems.append(f"cited a {loss_type} claim, which the persona must not see")
+
+    verdict = "as expected" if not problems else "NOT as expected: " + "; ".join(problems)
+    return not problems, verdict, counts
+
+
+def capture_persona(persona, suffix, topic, question, loss_type, env, runner=subprocess.run):
+    """Run one topic question as one persona. KB_QUERY_ROLE_ARN in `env` is the supervisor role."""
+    role_arn = env["KB_QUERY_ROLE_ARN"] + suffix
+    lines = kb_query.persona_lines(role_arn)
+    proc = run_kb(question, dict(env, KB_QUERY_ROLE_ARN=role_arn), runner)
+    ok, verdict, counts = judge_persona(lines, loss_type, proc.returncode, proc.stdout)
+    body = [
+        f"kb_query persona capture: {topic} question as {persona}",
+        f"question: {question}",
+        f"persona: {persona}",
+        f"lines: {', '.join(lines)}",
+        f"expected {loss_type} among the cited claims: "
+        + ("yes" if kb_tag.LINE_BY_LOSS_TYPE[loss_type] in lines else "none"),
+        f"exit status: {proc.returncode}",
+        f"verdict: {verdict}",
+        "cited claims by loss type: " + ", ".join(f"{t} {n}" for t, n in counts.items()),
+        "",
+    ] + output_tail(proc)
     return "\n".join(body), ok, ("" if ok else verdict)
 
 
@@ -237,7 +360,8 @@ FIELD_PATHS = {
 }
 RESULT_FIELDS = ("event_time", "operation", "caller", "stop_reason", "input_tokens", "output_tokens")
 ROW_LIMIT = 100  # at least 50; a result that reaches it is reported as truncated, never silently cut
-EXPECTED_NEW_ROWS = len(CASES)
+# Rows this run must add, keyed by what each query role adds to the supervisor role's name.
+EXPECTED_ROWS = {"": len(CASES) + len(TOPICS), "-property": len(TOPICS), "-auto": len(TOPICS)}
 LOOKBACK_SECONDS = 60     # query window starts this long before the script started
 RETRY_SECONDS = 90        # keep retrying until the expected rows appear, up to this long
 RETRY_WAIT = 15
@@ -252,9 +376,10 @@ def role_name_from_arn(role_arn):
 
 
 def build_query(role_name):
-    role = re.escape(role_name)
+    """Rows of the three query roles; role_name is the supervisor role."""
+    roles = "|".join(re.escape(role_name + suffix) for suffix in EXPECTED_ROWS)
     return (
-        f"filter identity.arn like /assumed-role\\/{role}\\//\n"
+        f"filter identity.arn like /assumed-role\\/({roles})\\//\n"
         "| parse identity.arn /assumed-role\\/(?<caller_name>[^\\/]+\\/[^\\/]+)$/\n"
         "| sort @timestamp desc\n"
         f"| limit {ROW_LIMIT}\n"
@@ -347,9 +472,10 @@ def capture_logs(logs, group, role_name, started_at, retry_seconds=RETRY_SECONDS
                  sleep=time.sleep, clock=time.monotonic):
     """Confirm fields, then query (window: started_at - 60 s to now) until this run's rows appear.
 
-    Retries until `retry_seconds` have passed. Returns (text, ok, message). ok means at least
-    EXPECTED_NEW_ROWS rows are newer than the script start and the result was not truncated;
-    otherwise message says what was found.
+    role_name is the supervisor role. Retries until `retry_seconds` have passed. Returns
+    (text, ok, message). ok means every query role has at least its EXPECTED_ROWS rows newer
+    than the script start and the result was not truncated; otherwise message says what was
+    found.
     """
     confirmed = confirm_fields(logs, group, role_name)
     query = build_query(role_name)
@@ -361,27 +487,32 @@ def capture_logs(logs, group, role_name, started_at, retry_seconds=RETRY_SECONDS
         attempt += 1
         results = run_insights(logs, group, query, window_start, int(time.time()) + 60)
         rows = rows_from_results(results)
-        new_rows = sum(1 for r in rows if r["event_time"] and parse_event_time(r["event_time"]) >= cutoff)
+        callers = [r["caller"].split("/")[0] for r in rows
+                   if r["event_time"] and parse_event_time(r["event_time"]) >= cutoff]
+        found = {role_name + suffix: callers.count(role_name + suffix) for suffix in EXPECTED_ROWS}
+        enough = all(found[role_name + suffix] >= need for suffix, need in EXPECTED_ROWS.items())
         truncated = len(rows) >= ROW_LIMIT
-        if new_rows >= EXPECTED_NEW_ROWS and not truncated:
+        if enough and not truncated:
             break
         remaining = deadline - clock()
         if truncated or remaining <= 0:
             break
         sleep(min(wait, remaining))
-    ok = new_rows >= EXPECTED_NEW_ROWS and not truncated
+    ok = enough and not truncated
+    per_role = [(role_name + suffix, found[role_name + suffix], need) for suffix, need in EXPECTED_ROWS.items()]
     if ok:
         message = ""
     elif truncated:
         message = (f"Logs Insights result reached the row limit ({ROW_LIMIT}); "
-                   "rows may be missing, so the 3 expected rows cannot be confirmed")
+                   "rows may be missing, so the expected rows cannot be confirmed")
     else:
-        message = (f"expected {EXPECTED_NEW_ROWS} rows from this run's kb_query calls within "
-                   f"{retry_seconds} s, found {new_rows} (after {attempt} attempt(s))")
+        message = (f"too few rows from this run's kb_query calls within {retry_seconds} s "
+                   f"(after {attempt} attempt(s)): "
+                   + ", ".join(f"{name} {n} of {need}" for name, n, need in per_role))
     text = "\n".join([
-        "Logs Insights capture: Bedrock invocation log, kb-query caller only",
+        "Logs Insights capture: Bedrock invocation log, the three query roles only",
         "fields selected: " + ", ".join(RESULT_FIELDS) + " (no accountId, no prompt or response bodies)",
-        "field names confirmed against one real entry: "
+        "field names confirmed against one real kb-query entry: "
         + ", ".join(f"{p} ({t})" for p, t in confirmed.items()),
         f"window: from {LOOKBACK_SECONDS} s before this run started, until now",
         "",
@@ -390,7 +521,8 @@ def capture_logs(logs, group, role_name, started_at, retry_seconds=RETRY_SECONDS
         "",
         f"attempts: {attempt}",
         f"row count: {len(rows)} (limit {ROW_LIMIT})",
-        f"rows from this run's kb_query calls: {new_rows} (expected at least {EXPECTED_NEW_ROWS})",
+        "rows from this run's kb_query calls, per role:",
+        *[f"  {name}: {n} (expected at least {need})" for name, n, need in per_role],
         f"result: {'OK' if ok else 'FAILED: ' + message}",
         "",
         render_rows(rows),
@@ -483,10 +615,28 @@ def run_captures(args, env, run_dir, started):
     for slug, question, expect, description, recorded in CASES:
         step(run_dir, f"02-kb-{slug}.txt",
              lambda q=question, e=expect, d=description, r=recorded: capture_kb(q, e, d, r, env), results)
+    for topic, question, loss_type in TOPICS:
+        for persona, suffix in PERSONAS:
+            step(run_dir, f"02-kb-{topic}-{persona}.txt",
+                 lambda p=persona, x=suffix, t=topic, q=question, v=loss_type: capture_persona(p, x, t, q, v, env),
+                 results)
     step(run_dir, "03-logs-insights-kb-query.txt",
          lambda: capture_logs(logs, args.log_group, role_name_from_arn(env.get("KB_QUERY_ROLE_ARN")), started),
          results)
     return results
+
+
+def preflight(env):
+    """Why the run must stop before any AWS call, or None."""
+    try:
+        name = role_name_from_arn(env.get("KB_QUERY_ROLE_ARN"))
+    except ValueError as exc:
+        return str(exc)
+    if not name.endswith(SUPERVISOR_SUFFIX):
+        return f"KB_QUERY_ROLE_ARN must name the supervisor role, ending in {SUPERVISOR_SUFFIX}"
+    if not any(DATA_OUT.glob("CLM-*.json")):
+        return "data/out is missing; run python data/generate.py first"
+    return None
 
 
 def build_parser():
@@ -501,6 +651,11 @@ def main(argv=None, env=None, captures=None):
     args = build_parser().parse_args(argv)
     env = dict(os.environ if env is None else env)
     env["AWS_REGION"] = REGION
+    if captures is None:  # a real run
+        problem = preflight(env)
+        if problem:
+            print(f"stopped before any AWS call: {problem}")
+            return EXIT_STEP
     started = time.time()
     run_dir = new_run_dir()
     results = (captures or run_captures)(args, env, run_dir, started)
