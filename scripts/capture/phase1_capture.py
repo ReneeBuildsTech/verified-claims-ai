@@ -211,9 +211,11 @@ CASES = (
 
 
 # (topic, question, the loss type the topic is about)
+# The guardrail blocked the earlier "Which claims involve ...?" wording for collision;
+# this wording passed all three personas for both topics live on 2026-12-12.
 TOPICS = (
-    ("theft", "Which claims involve theft? Give up to three claim numbers.", "theft"),
-    ("collision", "Which claims involve collision? Give up to three claim numbers.", "collision"),
+    ("theft", "Summarize up to three theft claims.", "theft"),
+    ("collision", "Summarize up to three collision claims.", "collision"),
 )
 # (persona, what it adds to the supervisor role's name)
 PERSONAS = (("property", "-property"), ("auto", "-auto"), ("supervisor", ""))

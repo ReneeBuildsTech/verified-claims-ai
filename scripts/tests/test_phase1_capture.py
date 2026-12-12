@@ -619,8 +619,8 @@ class PersonaCases(WithClaims):
 
     def test_questions_and_expectations(self):
         self.assertEqual([t[1] for t in cap.TOPICS], [
-            "Which claims involve theft? Give up to three claim numbers.",
-            "Which claims involve collision? Give up to three claim numbers.",
+            "Summarize up to three theft claims.",
+            "Summarize up to three collision claims.",
         ])
         expected = {("theft", "property"): "yes", ("theft", "auto"): "none", ("theft", "supervisor"): "yes",
                     ("collision", "property"): "none", ("collision", "auto"): "yes",
