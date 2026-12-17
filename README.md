@@ -1,5 +1,7 @@
 # verified-claims-ai
 
+A claims AI that answers only from Macie-screened data, scoped to each adjuster's line of business. Phase 2 (in progress) puts it on an AWS platform that deploys and rolls back on its own and tears down with one script.
+
 A synthetic-data AWS project. 500 generated insurance claims go into a raw bucket, Amazon Macie screens them, and only
 objects Macie did not flag are copied to a cleared bucket. A Bedrock knowledge base is built from the cleared bucket
 alone, and a command-line tool (`app/kb_query.py`) answers questions with Retrieve and Converse under a pinned
@@ -11,13 +13,15 @@ Medicare ID and commercial member ID fields, and 200 are clean. The generated fi
 
 **Phase 1** is what `stacks/ai` and the scripts, tests and documents around it contain: the Macie screening and copy
 gate, the knowledge base, the guardrail, the query CLI, optional invocation logging, and the evidence for each in
-`docs/evidence/`. The repo also holds Terraform for `stacks/foundation`, `stacks/app` and `stacks/gcp`; this README
-does not describe them.
+`docs/evidence/`. The repo also holds Terraform for `stacks/foundation`, which this README does not describe.
+`modules/*`, `stacks/app` and `stacks/gcp` are placeholders that define no resources.
 
 ## Flow
 
+Screen and load:
+
 ```mermaid
-flowchart TD
+flowchart LR
     gen["data/generate.py<br/>500 synthetic claims, local files"] -.->|"populated outside this repo's scripts"| raw[("Raw bucket")]
     raw --> job["Macie classification job<br/>run_macie_job, managed ALL + 2 custom identifiers"]
     job --> results[("Results bucket")]
@@ -29,9 +33,17 @@ flowchart TD
     cleared -->|"app/kb_tag.py, kb-tag role"| tags["Metadata file per claim<br/>line: property or auto"]
     tags -->|"written back"| cleared
     cleared -->|"ingestion job, kb-ingest role"| kb["Knowledge base<br/>Titan Text Embeddings V2, chunking NONE<br/>S3 Vectors index"]
+```
+
+Answer:
+
+```mermaid
+flowchart LR
     cli["app/kb_query.py, one of three query roles"] -->|"question"| ret["Retrieve<br/>filtered on line"]
-    ret --> kb
+    ret --> kb["Knowledge base"]
     kb -->|"chunks"| conv["Converse, Haiku 4.5 profile<br/>pinned numbered guardrail"]
+    cli -->|"question"| conv
+    ret -->|"nothing retrieved"| none["CLI says nothing was found,<br/>no Converse call"]
     conv --> ans["Answer with cited sources,<br/>or the block message"]
 ```
 
@@ -118,7 +130,7 @@ terraform -chdir=stacks/ai apply -var-file=switches.tfvars -var="copy_enabled=tr
 | `run_macie_job` | `false` | Starts one one-time Macie job over the raw bucket through `scripts/macie_job.sh` (100% sampling, selector ALL). Leave false until the raw bucket is populated. |
 | `copy_enabled` | `false` | False is a dry run: every guard runs and the counts are logged, but nothing is copied. True lets the Lambda copy unflagged objects once every guard passes. The result field paths were validated against real Macie output (job 2 dry run, then a real copy run of 200 objects with 0 flagged objects in the cleared bucket; ADR 0003 and the Macie evidence). A copy is still exposed to the scan-to-copy gap (ADR 0003). The variable alone copies nothing: the Lambda copies when a job-completed event or a manual invocation with a job ID reaches it. |
 | `enable_invocation_logging` | `false` | Creates a log group (14-day retention), a delivery role and the account-wide Bedrock logging configuration for the Region. `scripts/check_bedrock_logging.sh` fails the apply if a configuration already exists. The log holds unmasked text (ADR 0007). |
-| `bedrock_model_id` | Haiku 4.5 US inference profile | The policy of all three query roles follows the profile. The CLI default is a separate constant (`DEFAULT_MODEL_ID` in `app/kb_query.py`), so change both, or pass `--model-id` or `MODEL_ID` per run. Haiku 5.5 is blocked at the account level (ADR 0006). |
+| `bedrock_model_id` | Haiku 4.5 US inference profile | The policy of all three query roles follows the profile. The CLI default is a separate constant (`DEFAULT_MODEL_ID` in `app/kb_query.py`), so change both, or pass `--model-id` or `MODEL_ID` per run. As of ADR 0006 (2026-11-07), Haiku 5.5 was blocked at the account level. |
 
 The repo records no dollar figure for any of these.
 
